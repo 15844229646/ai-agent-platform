@@ -1,0 +1,69 @@
+# ── 运行时数据与数据库 ──────────────────────────────────────────
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# ── 日志与构建产物 ──────────────────────────────────────────────
+*.log
+*.exe
+*.dll
+*.so
+*.dylib
+*.zip
+*.tar.gz
+
+# ── 配置：只提交模板 ────────────────────────────────────────────
+# 真实配置可能含本地路径、端口、监听地址，不入库
+configs/hub.json
+configs/*.local.json
+workers/windows/worker.json
+workers/windows/worker.local.json
+workers/windows/data/
+
+# ── 环境变量文件 ────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── 凭据与密钥（按明确文件名/目录，不用宽泛通配）────────────────
+# 只排除「确实存放凭据的文件」，避免误伤含 token/secret 字样的源码
+workers/windows/data/worker-credentials.json
+.credentials/
+.secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+.pending-reports/
+
+# ── 生成的审查汇编（可由 scripts/build-chatgpt-review.mjs 重建）──
+docs/chatgpt-review/
+
+# ── 前端 ────────────────────────────────────────────────────────
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+.eslintcache
+
+# ── 编辑器与操作系统 ────────────────────────────────────────────
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+
+# ── 临时与缓存 ──────────────────────────────────────────────────
+tmp/
+.cache/
+*.tmp
+*.bak
+*.orig

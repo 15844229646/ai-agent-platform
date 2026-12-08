@@ -1,0 +1,15 @@
+{
+  "listen_addr": "127.0.0.1:8765",
+  "data_dir": "./data",
+  "database_path": "./data/hub.db",
+  "allowed_roots": ["C:\\Projects"],
+  "lease_seconds": 300,
+  "task_timeout_seconds": 1800,
+  "log_retention_days": 30,
+  "cancel_grace_seconds": 60,
+  "heartbeat_interval_seconds": 10,
+  "agent_offline_after_seconds": 60,
+  "lease_sweep_interval_seconds": 30,
+  "allow_non_loopback": false,
+  "log_level": "info"
+}

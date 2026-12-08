@@ -1,0 +1,122 @@
+name: Go Tests with Race Detector
+
+# 为什么需要单独的 Linux CI 跑 -race：
+#
+# 本项目的生产构建刻意保持 CGO_ENABLED=0（纯 Go SQLite，modernc.org/sqlite，
+# 见 ADR-0003）。Windows 开发机上没有 C 编译器，因此无法本地运行 -race。
+#
+# -race 检测器必须依赖 CGO（它需要 C 运行时的一部分）。
+# 折中方案：在 Linux CI 上用 CGO_ENABLED=1 只跑测试，
+# 生产构建仍然是 CGO_ENABLED=0。
+#
+# 这条边界必须守住：
+#   · go build / 发布产物 → CGO_ENABLED=0
+#   · go test -race      → CGO_ENABLED=1（仅 CI）
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  # 任务一：生产构建配置验证（CGO_ENABLED=0）
+  # 确保没人为了跑测试而给生产引入 CGO 依赖。
+  build-no-cgo:
+    name: Build (CGO disabled, production config)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod has no CGO-only dependency
+        run: |
+          # mattn/go-sqlite3 是 CGO 依赖，绝不能出现在依赖树里
+          if grep -q "mattn/go-sqlite3" go.mod go.sum 2>/dev/null; then
+            echo "::error::mattn/go-sqlite3 (CGO-only) found; this breaks the no-CGO production build"
+            exit 1
+          fi
+          echo "OK: no CGO-only SQLite driver in dependency tree"
+
+      - name: Build with CGO disabled
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Test with CGO disabled
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./... -count=1
+
+  # 任务二：Race Detector（CGO_ENABLED=1，仅测试）
+  race:
+    name: Race Detector (${{ matrix.goos }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install GCC (required by -race)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+          gcc --version
+
+      - name: Show toolchain
+        run: |
+          go version
+          go env CGO_ENABLED
+
+      - name: Run race detector
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go test -race -count=1 ./...
+
+      # 并发相关包单独加压：重复多次以放大竞争窗口。
+      # 只跑关键包，避免 CI 时间过长。
+      - name: Stress concurrency-sensitive packages
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go test -race -count=5 ./internal/execution/...
+          go test -race -count=5 ./internal/database/...
+
+  # 任务三：格式与静态检查
+  lint:
+    name: Format & Vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::The following files are not gofmt-ed:"
+            echo "$unformatted"
+            exit 1
+          fi
+          echo "OK: all files are gofmt-ed"
+
+      - name: go vet
+        run: go vet ./...

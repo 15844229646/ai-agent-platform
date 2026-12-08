@@ -1,0 +1,173 @@
+// Package security 提供路径白名单校验、Token 生成与日志脱敏。
+//
+// 路径白名单是本项目的第一道安全边界：Worker 只能操作配置里明确列出的目录。
+// 规则见 docs/security-design.md 第 3 节，Hub 与 Worker 使用同一套语义。
+//
+// 设计要点（均由实测确认，见 docs/agent-design.md 14.5）：
+//   - 用 filepath.Rel 判断包含关系，不用字符串前缀比较
+//   - Rel 报错（跨卷 / UNC / 不同根）一律拒绝，不 fallback
+//   - UNC 路径与设备前缀（\\?\、\\.\）直接拒绝
+package security
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+var (
+	// ErrPathOutsideRoots 表示目标路径不在任何授权根目录内。
+	ErrPathOutsideRoots = errors.New("path is outside allowed roots")
+	// ErrPathContainsParentRef 表示原始输入含 ".."，直接拒绝而不是清洗后放行。
+	ErrPathContainsParentRef = errors.New("path contains parent directory reference")
+	// ErrPathNotAbsolute 表示目标路径不是绝对路径。
+	ErrPathNotAbsolute = errors.New("path is not absolute")
+	// ErrPathIsUNC 表示目标路径是 UNC 或设备路径。
+	ErrPathIsUNC = errors.New("UNC and device paths are not allowed")
+)
+
+// PathChecker 判断路径是否落在授权根目录内。
+type PathChecker struct {
+	// roots 是规范化后的根目录（正斜杠、无尾部分隔符、已解析符号链接）。
+	roots []string
+}
+
+// NewPathChecker 创建检查器。根目录不存在时返回错误——配置写错不应该静默通过。
+//
+// resolveSymlinks 为 false 时跳过 EvalSymlinks（仅用于根目录尚不存在的场景，如首次建项目前）。
+func NewPathChecker(roots []string, resolveSymlinks bool) (*PathChecker, error) {
+	if len(roots) == 0 {
+		return nil, errors.New("allowed roots is empty")
+	}
+
+	normalizedRoots := make([]string, 0, len(roots))
+	for _, rootPath := range roots {
+		normalized, err := normalizePath(rootPath, resolveSymlinks)
+		if err != nil {
+			return nil, fmt.Errorf("normalize allowed root %q: %w", rootPath, err)
+		}
+		normalizedRoots = append(normalizedRoots, normalized)
+	}
+	return &PathChecker{roots: normalizedRoots}, nil
+}
+
+// Roots 返回规范化后的根目录，便于日志与 /system/info 展示。
+func (checker *PathChecker) Roots() []string {
+	copied := make([]string, len(checker.roots))
+	copy(copied, checker.roots)
+	return copied
+}
+
+// Check 判断 targetPath 是否可操作。
+//
+// 判定顺序（任一失败即拒绝）：
+//  1. 原始输入不得含 ".."
+//  2. 不得是 UNC 或设备路径
+//  3. 必须是绝对路径
+//  4. 规范化（含符号链接解析）
+//  5. 对每个根目录用 filepath.Rel 判断是否被包含；Rel 报错即拒绝
+func (checker *PathChecker) Check(targetPath string) error {
+	if containsParentReference(targetPath) {
+		return fmt.Errorf("%w: %s", ErrPathContainsParentRef, targetPath)
+	}
+	if isUNCPath(targetPath) {
+		return fmt.Errorf("%w: %s", ErrPathIsUNC, targetPath)
+	}
+	if !filepath.IsAbs(targetPath) {
+		return fmt.Errorf("%w: %s", ErrPathNotAbsolute, targetPath)
+	}
+
+	normalized, err := normalizePath(targetPath, true)
+	if err != nil {
+		return fmt.Errorf("normalize target path %q: %w", targetPath, err)
+	}
+
+	for _, rootPath := range checker.roots {
+		if isContained(rootPath, normalized) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrPathOutsideRoots, targetPath)
+}
+
+// IsAllowed 是 Check 的布尔形式，方便在 handler 里用。
+func (checker *PathChecker) IsAllowed(targetPath string) bool {
+	return checker.Check(targetPath) == nil
+}
+
+// isContained 判断 target 是否等于 root 或位于 root 之下。
+//
+// 用 filepath.Rel 而不是字符串前缀：实测 `D:\.AcmpJobX\proj` 与根 `D:\.AcmpJob`
+// 前缀相同但完全不是子目录，前缀比较会误判为允许。
+func isContained(rootPath, targetPath string) bool {
+	relativePath, err := filepath.Rel(rootPath, targetPath)
+	if err != nil {
+		// 跨卷、UNC、不同根：无法建立相对关系，一律拒绝，不做任何 fallback。
+		return false
+	}
+	if relativePath == "." {
+		return true // target 就是 root 本身
+	}
+	if relativePath == ".." {
+		return false
+	}
+	if strings.HasPrefix(relativePath, ".."+string(filepath.Separator)) {
+		return false
+	}
+	// Rel 在 Windows 上不会返回绝对路径，但跨盘符以外的异常情况仍做保护
+	return !filepath.IsAbs(relativePath)
+}
+
+// containsParentReference 只检查原始输入的路径组件里是否有 ".."。
+// 不清洗后再判断：a/../../b 清洗后可能落在合法位置，但意图可疑，直接拒绝更可靠。
+func containsParentReference(targetPath string) bool {
+	slashed := strings.ReplaceAll(targetPath, "\\", "/")
+	for _, component := range strings.Split(slashed, "/") {
+		if component == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// isUNCPath 判断是否为 UNC（\\server\share）或设备路径（\\?\、\\.\）。
+//
+// 网络共享不在授权范围：它的内容不由本机 ACL 保护，且 EvalSymlinks 在 UNC 上的
+// 行为不可靠，无法保证白名单判定的准确性。
+func isUNCPath(targetPath string) bool {
+	return strings.HasPrefix(targetPath, `\\`) || strings.HasPrefix(targetPath, `//`)
+}
+
+// normalizePath 把路径统一成「绝对、正斜杠、无尾部分隔符、解析符号链接」的形式。
+func normalizePath(targetPath string, resolveSymlinks bool) (string, error) {
+	absolutePath, err := filepath.Abs(targetPath)
+	if err != nil {
+		return "", fmt.Errorf("make absolute: %w", err)
+	}
+
+	if resolveSymlinks {
+		resolvedPath, resolveErr := filepath.EvalSymlinks(absolutePath)
+		if resolveErr != nil {
+			// 路径尚不存在时退化为按字面值规范化：创建项目前目录可能还没建，
+			// 校验不应因此失败到无法给出明确原因。
+			if !errors.Is(resolveErr, os.ErrNotExist) {
+				return "", fmt.Errorf("resolve symlinks: %w", resolveErr)
+			}
+		} else {
+			absolutePath = resolvedPath
+		}
+	}
+
+	cleaned := filepath.ToSlash(filepath.Clean(absolutePath))
+	if len(cleaned) > 1 && strings.HasSuffix(cleaned, "/") {
+		cleaned = strings.TrimSuffix(cleaned, "/")
+	}
+	return cleaned, nil
+}
+
+// EqualPathFold 按 Windows 语义比较两个已规范化路径（大小写不敏感）。
+func EqualPathFold(left, right string) bool {
+	return strings.EqualFold(strings.ReplaceAll(left, "\\", "/"), strings.ReplaceAll(right, "\\", "/"))
+}
