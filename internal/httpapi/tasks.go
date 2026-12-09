@@ -129,6 +129,24 @@ func (server *Server) writeTaskError(
 	case errors.Is(err, execution.ErrExecutionNotFound):
 		writeError(responseWriter, http.StatusNotFound, codeExecutionNotFound,
 			"execution not found", nil)
+	case errors.Is(err, execution.ErrApprovalNotFound):
+		writeError(responseWriter, http.StatusNotFound, codeApprovalNotFound,
+			"approval not found", nil)
+	case errors.Is(err, execution.ErrApprovalAlreadyDecided):
+		writeError(responseWriter, http.StatusConflict, codeApprovalAlreadyDecided,
+			"approval has already been decided", nil)
+	case errors.Is(err, execution.ErrApprovalExpired):
+		writeError(responseWriter, http.StatusConflict, codeApprovalExpired,
+			"approval has expired", nil)
+	case errors.Is(err, execution.ErrApprovalConflict):
+		writeError(responseWriter, http.StatusConflict, codeApprovalConflict,
+			"external_request_id conflicts with an existing approval", nil)
+	case errors.Is(err, execution.ErrApprovalExecutionInactive):
+		writeError(responseWriter, http.StatusConflict, codeApprovalExecutionEnded,
+			"execution is no longer active", nil)
+	case errors.Is(err, execution.ErrInvalidApprovalInput):
+		writeError(responseWriter, http.StatusBadRequest, codeInvalidRequest,
+			err.Error(), nil)
 	case errors.Is(err, execution.ErrProjectNotActive):
 		writeError(responseWriter, http.StatusConflict, codeProjectStatusConflict,
 			"project is not active; cannot create tasks", nil)

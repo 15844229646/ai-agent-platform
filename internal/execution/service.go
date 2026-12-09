@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/acmpjob/ai-agent-platform/internal/database"
@@ -36,6 +37,12 @@ type Service struct {
 	config    Config
 	publisher Publisher
 	now       func() time.Time
+
+	// 审批长轮询的进程内唤醒机制。按 approval_id 分组，
+	// 与全局 event.Bus 解耦：Bus 在缓冲满时会丢事件，不能作为
+	// 「审批结论不丢」的唯一依赖；这里只负责唤醒，最终还是读库确认。
+	approvalWaitersMu sync.Mutex
+	approvalWaiters   map[string]map[chan struct{}]struct{}
 }
 
 // NewService 创建服务。
@@ -52,6 +59,8 @@ func NewService(db *sql.DB, config Config, publisher Publisher) *Service {
 		config:    config,
 		publisher: publisher,
 		now:       time.Now,
+
+		approvalWaiters: make(map[string]map[chan struct{}]struct{}),
 	}
 }
 
@@ -507,16 +516,9 @@ func (service *Service) endExecutionWithSummary(
 		return err
 	}
 
-	// 5) 取消该轮所有 pending 审批。
+	// 5) 取消该轮所有 pending 审批，并写审计（与结束 execution 同事务）。
 	//    必须与结束 execution 同事务，否则会留下僵尸审批。
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE task_approvals
-		   SET status = 'cancelled',
-		       decided_at = ?,
-		       decision_note = 'execution ended',
-		       updated_at = ?
-		 WHERE execution_id = ? AND status = 'pending'`,
-		domain.FormatTime(now), domain.FormatTime(now), executionID); err != nil {
+	if err := cancelPendingApprovalsTx(ctx, tx, executionID, "execution ended", now); err != nil {
 		return fmt.Errorf("cancel pending approvals: %w", err)
 	}
 

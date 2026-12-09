@@ -96,6 +96,11 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 404 | `project_not_found` | **项目接口**：项目不存在（含非法 ID） |
 | 404 | `task_not_found` | **任务接口**：任务不存在，或不属于 URL 中指定的项目 |
 | 404 | `execution_not_found` | **执行资源接口（A2-5-2 起）**：执行轮次不存在，或不属于 URL 中指定的任务 |
+| 404 | `approval_not_found` | **审批接口**：审批不存在，或不属于指定执行轮次 |
+| 409 | `approval_already_decided` | 审批已进入终态，不能再次决策 |
+| 409 | `approval_expired` | 审批已过期 |
+| 409 | `approval_conflict` | `external_request_id` 对应了不同请求内容 |
+| 409 | `approval_execution_ended` | 执行轮次已失效，不能发起或决策审批 |
 | 409 | `project_already_exists` | **项目接口**：`root_path_key` 重复 |
 | 409 | `project_status_conflict` | **项目接口**：归档是终态；PATCH 试图设置 `archived` |
 | 503 | `service_unavailable` | **项目接口**：未配置 `allowed_roots`，项目服务不可用 |
@@ -529,6 +534,11 @@ GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/steps  ✅ �
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/logs   ✅ 已实现（2-A2-5-3）
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/commands ✅ 已实现（2-A2-5-4）
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/artifacts ✅ 已实现（2-A2-5-5，仅元数据）
+POST  /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/approvals ✅ 已实现（2-A2-5-6）
+GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/approvals ✅ 已实现（2-A2-5-6）
+GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID} ✅ 已实现（2-A2-5-6）
+GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}/wait ✅ 已实现（2-A2-5-6）
+POST  /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}/decision ✅ 已实现（2-A2-5-6）
 GET   /api/v1/tasks/{id}
 GET   /api/v1/tasks/{id}/executions                     所有执行轮次
 GET   /api/v1/tasks/{id}/executions/{executionId}       单个轮次详情
@@ -544,7 +554,7 @@ GET   /api/v1/tasks/{id}/approvals?execution_id=
 POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 ```
 
-> 除项目下的创建 / 列表 / 详情与执行步骤、日志、命令、产物元数据查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
+> 除项目下的创建 / 列表 / 详情与执行步骤、日志、命令、产物元数据、审批查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
 
 ### 3.1 创建（已实现，阶段 2-A2-3）
 
@@ -853,6 +863,77 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/artifac
 - 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含产物信息。
 - 只读：不写入、不修改上传状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
 
+### 3.2.5 危险操作审批（已实现，阶段 2-A2-5-6）
+
+```http
+POST /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/approvals
+GET  /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/approvals?status=&limit=&offset=
+GET  /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}
+GET  /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}/wait?timeout=25
+POST /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}/decision
+```
+
+#### 创建
+
+```json
+{
+  "action": "shell: git push origin main",
+  "description": "Agent 请求推送到远端仓库",
+  "risk_level": "high",
+  "source": "opencode_permission",
+  "external_request_id": "perm_req_abc123",
+  "requested_by": "worker:desktop-01",
+  "timeout_seconds": 600
+}
+```
+
+- `action` 必填，≤500 字符；`description` ≤4000；`risk_level` ∈ low/medium/high（默认 medium）；`source` ∈ opencode_permission/worker_scanner/hub（默认 opencode_permission）；`timeout_seconds` 1–3600，默认 600。
+- 只在**项目 active 且 execution active** 时允许创建；`paused/archived` → `409 project_status_conflict`，execution 已结束 → `409 approval_execution_ended`。
+- **幂等**：`external_request_id` 非空时，同一 `execution_id` 内由数据库部分唯一索引保证只有一条；内容（action/description/risk/source）一致返回原记录（HTTP 200），不一致返回 `409 approval_conflict`。空串表示不使用幂等，每次创建新记录。
+- 创建成功返回 `201`（幂等命中 `200`），并写审计 `approval.created`。
+
+#### 查询
+
+- 列表参数：`status`（pending/approved/rejected/expired/cancelled，缺省全部）、`limit` 默认 50/上限 200、`offset` 负数归一为 0。
+- 排序固定 `created_at DESC, id DESC`；`total` 使用相同筛选条件。
+- 详情/列表按 `execution_id` 限定；审批不属于该执行轮次 → `404 approval_not_found`。
+- 历史 execution 的审批始终可查；项目 paused/archived 不影响读取。
+
+#### 决策
+
+```json
+{ "decision": "approved", "decided_by": "user:local", "note": "允许本次推送" }
+```
+
+- `decision` 只能是 `approved` / `rejected`。
+- 决策通过**带条件的单条 UPDATE** 完成：审批 `pending`、属于该 execution、execution 属于该 task/project 且仍 `active`；任一不满足都不生效。
+- 终态不可逆：任何已决策/已过期/已取消的审批再次决策 → `409 approval_already_decided`；审批已到期 → 先转 `expired` 并返回 `409 approval_expired`。
+- 决策与审计 `approval.approved` / `approval.rejected` 在**同一事务**内提交；审计写入失败则决策回滚。
+- 并发批准/拒绝只有一个成功，另一个返回冲突。
+
+#### 长轮询
+
+```http
+GET .../approvals/{approvalID}/wait?timeout=25
+```
+
+- `timeout` 默认 25 秒、上限 60 秒；非整数或 ≤0 → 400。
+- 等待期间**不持有 SQLite 事务**：订阅进程内唤醒 → 短 `ReadTx` 读库 → 等待；决策/过期会主动唤醒，另有 2 秒兜底复查（外部取消路径不逐一通知）。
+- 订阅发生在读库之前，避免「决策早于订阅」的竞态；每次唤醒后都重新读库确认最终状态。
+- 超时返回当前 `pending` 记录（不伪造结论）；客户端断开时返回 `503 request_cancelled`（context 取消）。
+- 同一审批可被多个等待者同时等待，均能读到最终数据库状态。
+
+#### 执行失效
+
+- execution 结束（review/failed/cancelled）、租约过期回收、任务取消、强制取消、Worker 释放时，其 pending 审批统一置 `cancelled` 并写审计 `approval.cancelled`，与结束 execution 在同一事务内完成。
+- 旧 execution 的审批不会影响新 execution；历史审批保留，不删除。
+
+#### 安全与信任边界
+
+- `requested_by` / `decided_by` 是**客户端提供的展示/审计标签**，V0.1 没有用户身份认证，不能当作可信身份或授权依据；当前仍只允许本机回环访问（Host/Origin 不是认证）。
+- `action` / `description` / `decision_note` 响应前会经过 `security.Redact`（数据库原文不变）；审计只记录状态、风险级别等结构化字段，不记录这些自由文本。
+- 不返回 `task_id`、Token、claim token 或内部路径。
+
 ### 3.3 取消（幂等）
 
 ```http
@@ -892,6 +973,8 @@ POST /api/v1/tasks/{id}/review/reject
 - `review` 阶段 execution 已 `ended`，`claim_token` 已失效，租约已清除（见 `architecture.md` 4.2）。
 - `reject` 的 `note` 写入 `task_logs`（`source=hub`）并保存到 `tasks.review_note`，拼进下一轮 prompt。
 - 不提供 `/tasks/{id}/approve`、`/tasks/{id}/reject`（第一轮的旧路径已废弃）。保留 `/tasks/{id}/approvals/{id}/decide` 专用于危险操作。
+
+> 危险操作审批已在 3.2.5 以项目嵌套路径实现；旧的任务级 `/tasks/{id}/approvals/{id}/decide` 当前未注册，实现时以 3.2.5 为准。
 
 **为什么必须分开**：两者回答的问题不同（代码质量 vs 单条操作授权），时机不同（执行后 vs 执行中），拒绝后果不同（回队列 vs 任务失败）。同一路径会导致「批准一条命令」被误实现为「任务完成」。
 

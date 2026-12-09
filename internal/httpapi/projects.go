@@ -22,17 +22,22 @@ import (
 // 命名沿用仓库现有约定（小写蛇形，见 docs/api-design.md 1.5）；
 // 比通用码更具体的用 project_ 前缀，方便前端区分「项目不存在」与普通 404。
 const (
-	codeInvalidRequest        = "invalid_request"
-	codeInvalidJSON           = "invalid_json"
-	codeProjectNotFound       = "project_not_found"
-	codeProjectAlreadyExists  = "project_already_exists"
-	codeProjectPathForbidden  = "project_path_forbidden"
-	codeProjectStatusConflict = "project_status_conflict"
-	codeTaskNotFound          = "task_not_found"
-	codeExecutionNotFound     = "execution_not_found"
-	codeProjectUnavailable    = "service_unavailable"
-	codeRequestCancelled      = "request_cancelled"
-	codeInternalError         = "internal_error"
+	codeInvalidRequest         = "invalid_request"
+	codeInvalidJSON            = "invalid_json"
+	codeProjectNotFound        = "project_not_found"
+	codeProjectAlreadyExists   = "project_already_exists"
+	codeProjectPathForbidden   = "project_path_forbidden"
+	codeProjectStatusConflict  = "project_status_conflict"
+	codeTaskNotFound           = "task_not_found"
+	codeExecutionNotFound      = "execution_not_found"
+	codeApprovalNotFound       = "approval_not_found"
+	codeApprovalAlreadyDecided = "approval_already_decided"
+	codeApprovalExpired        = "approval_expired"
+	codeApprovalConflict       = "approval_conflict"
+	codeApprovalExecutionEnded = "approval_execution_ended"
+	codeProjectUnavailable     = "service_unavailable"
+	codeRequestCancelled       = "request_cancelled"
+	codeInternalError          = "internal_error"
 )
 
 // 列表分页边界，与 docs/api-design.md 1.6 一致。项目与任务列表共用。
@@ -67,6 +72,16 @@ func (server *Server) registerProjectRoutes(router chi.Router) {
 			server.handleListExecutionCommands)
 		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/artifacts",
 			server.handleListExecutionArtifacts)
+		router.Post("/{projectID}/tasks/{taskID}/executions/{executionID}/approvals",
+			server.handleCreateApproval)
+		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/approvals",
+			server.handleListApprovals)
+		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}",
+			server.handleGetApproval)
+		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}/wait",
+			server.handleWaitApproval)
+		router.Post("/{projectID}/tasks/{taskID}/executions/{executionID}/approvals/{approvalID}/decision",
+			server.handleDecideApproval)
 	})
 }
 

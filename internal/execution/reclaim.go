@@ -95,12 +95,8 @@ func (service *Service) ReclaimExpiredExecution(
 		return nil, fmt.Errorf("load task %s for reclaim: %w", taskID, err)
 	}
 
-	// 4) 取消该轮所有 pending 审批（与结束 execution 同事务）
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE task_approvals
-		   SET status = 'cancelled', decided_at = ?, decision_note = 'execution ended', updated_at = ?
-		 WHERE execution_id = ? AND status = 'pending'`,
-		domain.FormatTime(now), domain.FormatTime(now), executionID); err != nil {
+	// 4) 取消该轮所有 pending 审批并写审计（与结束 execution 同事务）
+	if err := cancelPendingApprovalsTx(ctx, tx, executionID, "execution ended", now); err != nil {
 		return nil, fmt.Errorf("cancel approvals on reclaim: %w", err)
 	}
 
@@ -276,13 +272,10 @@ func (service *Service) LockTaskForCancel(ctx context.Context, taskID, reason st
 			return false, fmt.Errorf("mark cancel requested: %w", err)
 		}
 
-		// 取消该轮 pending 审批：用户已取消，不需要再等他批准
+		// 取消该轮 pending 审批并写审计：用户已取消，不需要再等他批准
 		if currentExecutionID.Valid && currentExecutionID.String != "" {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE task_approvals
-				   SET status = 'cancelled', decided_at = ?, decision_note = 'task cancelled', updated_at = ?
-				 WHERE execution_id = ? AND status = 'pending'`,
-				domain.FormatTime(now), domain.FormatTime(now), currentExecutionID.String); err != nil {
+			if err := cancelPendingApprovalsTx(
+				ctx, tx, currentExecutionID.String, "task cancelled", now); err != nil {
 				return false, fmt.Errorf("cancel approvals on task cancel: %w", err)
 			}
 		}
@@ -354,11 +347,8 @@ func (service *Service) ForceCancelExpired(
 			domain.FormatTime(now), domain.FormatTime(now), executionID.String); err != nil {
 			return false, fmt.Errorf("end execution on force cancel: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE task_approvals
-			   SET status = 'cancelled', decided_at = ?, decision_note = 'execution ended', updated_at = ?
-			 WHERE execution_id = ? AND status = 'pending'`,
-			domain.FormatTime(now), domain.FormatTime(now), executionID.String); err != nil {
+		if err := cancelPendingApprovalsTx(
+			ctx, tx, executionID.String, "execution ended", now); err != nil {
 			return false, fmt.Errorf("cancel approvals on force cancel: %w", err)
 		}
 	}
