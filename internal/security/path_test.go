@@ -190,30 +190,122 @@ func TestContainsParentReference(t *testing.T) {
 	}
 }
 
+// TestIsContainedDirectly 验证「包含关系」判定逻辑。
+//
+// 重要：这个测试必须使用**平台无关**的路径构造。
+//
+// 早先的实现直接硬编码 Windows 路径字面量（`D:\.AcmpJob`），
+// 在 Windows 上通过，但在 Linux 上失败——因为 Linux 的 filepath.Rel
+// 不认识 `D:` 这个卷前缀，会把 `D:/.AcmpJob` 当成相对路径，
+// `Rel` 返回错误，isContained 于是返回 false（这本身是正确行为：
+// 无法建立相对关系就拒绝）。
+//
+// 用 t.TempDir() 拿到真实存在的绝对路径，再在其下构造子路径与兄弟路径，
+// 这样在 Windows / Linux / macOS 上语义一致。
 func TestIsContainedDirectly(t *testing.T) {
+	basePath := t.TempDir()
+	rootPath := filepath.Join(basePath, "root")
+	siblingPath := filepath.Join(basePath, "root-sibling")
+
+	for _, dirPath := range []string{rootPath, siblingPath} {
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatalf("create dir %s: %v", dirPath, err)
+		}
+	}
+
 	cases := []struct {
 		name     string
 		root     string
 		target   string
 		expected bool
 	}{
-		{"same", `D:\.AcmpJob`, `D:\.AcmpJob`, true},
-		{"child", `D:\.AcmpJob`, `D:\.AcmpJob\proj`, true},
-		{"deep child", `D:\.AcmpJob`, `D:\.AcmpJob\a\b\c`, true},
-		{"shared prefix", `D:\.AcmpJob`, `D:\.AcmpJobX\proj`, false},
-		{"parent", `D:\.AcmpJob`, `D:\`, false},
-		{"sibling", `D:\.AcmpJob\a`, `D:\.AcmpJob\b`, false},
-		{"different volume", `D:\.AcmpJob`, `C:\Windows`, false},
+		{
+			name:     "same",
+			root:     rootPath,
+			target:   rootPath,
+			expected: true,
+		},
+		{
+			name:     "child",
+			root:     rootPath,
+			target:   filepath.Join(rootPath, "proj"),
+			expected: true,
+		},
+		{
+			name:     "deep child",
+			root:     rootPath,
+			target:   filepath.Join(rootPath, "a", "b", "c"),
+			expected: true,
+		},
+		{
+			// 最关键的一条：前缀相同但不是子目录
+			name:     "shared prefix sibling",
+			root:     rootPath,
+			target:   siblingPath,
+			expected: false,
+		},
+		{
+			name:     "parent",
+			root:     rootPath,
+			target:   basePath,
+			expected: false,
+		},
+		{
+			name:     "sibling",
+			root:     filepath.Join(basePath, "root", "a"),
+			target:   filepath.Join(basePath, "root", "b"),
+			expected: false,
+		},
 	}
+
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			// 这些用例只验证 Rel 语义，不依赖真实目录，所以直接用较宽容的规范化。
-			rootPath := filepath.ToSlash(testCase.root)
-			targetPath := filepath.ToSlash(testCase.target)
-			if actual := isContained(rootPath, targetPath); actual != testCase.expected {
+			// isContained 接收的是规范化后的路径（正斜杠形式，
+			// 与 PathChecker.normalizePath 的输出一致）。
+			rootSlash := filepath.ToSlash(testCase.root)
+			targetSlash := filepath.ToSlash(testCase.target)
+
+			if actual := isContained(rootSlash, targetSlash); actual != testCase.expected {
 				t.Errorf("isContained(%q, %q) = %v, want %v",
-					rootPath, targetPath, actual, testCase.expected)
+					rootSlash, targetSlash, actual, testCase.expected)
 			}
 		})
+	}
+}
+
+// 无法建立相对关系的路径必须被拒绝（Rel 报错即拒绝，不做 fallback）。
+//
+// 这条规则在两个平台上的表现不同，但验证的是同一条业务规则：
+//   - Windows：跨盘符（C:\ 与 D:\）无法建立相对关系
+//   - POSIX  ：绝对路径与相对路径混用无法建立相对关系
+//
+// 两处都要求 isContained 返回 false，且不依赖任何平台专有的路径字面量。
+func TestIsContainedRejectsUnresolvablePaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		crossVolumeCases := [][2]string{
+			{`D:\.AcmpJob`, `C:\Windows`},
+			{`C:\Projects`, `D:\Projects`},
+		}
+		for _, testCase := range crossVolumeCases {
+			rootSlash := filepath.ToSlash(testCase[0])
+			targetSlash := filepath.ToSlash(testCase[1])
+			if isContained(rootSlash, targetSlash) {
+				t.Errorf("isContained(%q, %q) must be false for cross-volume paths",
+					rootSlash, targetSlash)
+			}
+		}
+		return
+	}
+
+	// POSIX：绝对路径 vs 相对路径 → filepath.Rel 报错 → 必须拒绝
+	rootPath := filepath.Join(t.TempDir(), "root")
+	if err := os.MkdirAll(rootPath, 0o755); err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+
+	rootSlash := filepath.ToSlash(rootPath)
+	if isContained(rootSlash, "relative/path") {
+		t.Errorf("isContained(%q, %q) must be false when Rel cannot resolve",
+			rootSlash, "relative/path")
 	}
 }
