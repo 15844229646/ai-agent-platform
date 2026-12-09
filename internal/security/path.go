@@ -26,6 +26,11 @@ var (
 	ErrPathNotAbsolute = errors.New("path is not absolute")
 	// ErrPathIsUNC 表示目标路径是 UNC 或设备路径。
 	ErrPathIsUNC = errors.New("UNC and device paths are not allowed")
+	// ErrPathEmpty 表示输入为空或只有空白字符。
+	//
+	// 必须显式拒绝：filepath.Abs("") 会返回当前工作目录，
+	// 空输入因此可能被误判成「合法绝对路径」。
+	ErrPathEmpty = errors.New("path is empty")
 )
 
 // PathChecker 判断路径是否落在授权根目录内。
@@ -63,33 +68,57 @@ func (checker *PathChecker) Roots() []string {
 // Check 判断 targetPath 是否可操作。
 //
 // 判定顺序（任一失败即拒绝）：
-//  1. 原始输入不得含 ".."
-//  2. 不得是 UNC 或设备路径
-//  3. 必须是绝对路径
-//  4. 规范化（含符号链接解析）
-//  5. 对每个根目录用 filepath.Rel 判断是否被包含；Rel 报错即拒绝
+//  1. 原始输入不得为空
+//  2. 原始输入不得含 ".."
+//  3. 不得是 UNC 或设备路径
+//  4. 必须是绝对路径
+//  5. 规范化（含符号链接解析）
+//  6. 对每个根目录用 filepath.Rel 判断是否被包含；Rel 报错即拒绝
 func (checker *PathChecker) Check(targetPath string) error {
+	_, err := checker.check(targetPath, true)
+	return err
+}
+
+// AuthorizeLexical 做纯词法校验并返回规范化路径，全程不接触文件系统。
+//
+// 用于 Hub 侧的项目登记：Hub 只回答「这个路径字符串是否落在 allowed_roots 内」，
+// 不解析符号链接、不检查目录是否存在、不执行 git。
+// 真实目录、symlink / junction 逃逸、Git 工作区由 Worker 在领取任务时验证
+// （职责切分见 docs/security-design.md 3.2）。
+//
+// 返回的规范化形式（绝对、正斜杠、无尾部分隔符）同时是 root_path_key 的输入，
+// 因此「校验的路径」与「入库的路径」保证是同一个值。
+func (checker *PathChecker) AuthorizeLexical(targetPath string) (string, error) {
+	return checker.check(targetPath, false)
+}
+
+// check 是 Check 与 AuthorizeLexical 的共同实现。
+// resolveSymlinks 决定是否解析符号链接：Hub 项目登记传 false，Worker 侧校验传 true。
+func (checker *PathChecker) check(targetPath string, resolveSymlinks bool) (string, error) {
+	if strings.TrimSpace(targetPath) == "" {
+		return "", ErrPathEmpty
+	}
 	if containsParentReference(targetPath) {
-		return fmt.Errorf("%w: %s", ErrPathContainsParentRef, targetPath)
+		return "", fmt.Errorf("%w: %s", ErrPathContainsParentRef, targetPath)
 	}
 	if isUNCPath(targetPath) {
-		return fmt.Errorf("%w: %s", ErrPathIsUNC, targetPath)
+		return "", fmt.Errorf("%w: %s", ErrPathIsUNC, targetPath)
 	}
 	if !filepath.IsAbs(targetPath) {
-		return fmt.Errorf("%w: %s", ErrPathNotAbsolute, targetPath)
+		return "", fmt.Errorf("%w: %s", ErrPathNotAbsolute, targetPath)
 	}
 
-	normalized, err := normalizePath(targetPath, true)
+	normalized, err := normalizePath(targetPath, resolveSymlinks)
 	if err != nil {
-		return fmt.Errorf("normalize target path %q: %w", targetPath, err)
+		return "", fmt.Errorf("normalize target path %q: %w", targetPath, err)
 	}
 
 	for _, rootPath := range checker.roots {
 		if isContained(rootPath, normalized) {
-			return nil
+			return normalized, nil
 		}
 	}
-	return fmt.Errorf("%w: %s", ErrPathOutsideRoots, targetPath)
+	return "", fmt.Errorf("%w: %s", ErrPathOutsideRoots, targetPath)
 }
 
 // IsAllowed 是 Check 的布尔形式，方便在 handler 里用。
@@ -162,9 +191,23 @@ func normalizePath(targetPath string, resolveSymlinks bool) (string, error) {
 
 	cleaned := filepath.ToSlash(filepath.Clean(absolutePath))
 	if len(cleaned) > 1 && strings.HasSuffix(cleaned, "/") {
-		cleaned = strings.TrimSuffix(cleaned, "/")
+		trimmed := strings.TrimSuffix(cleaned, "/")
+		// 盘符根（C:/、D:/）去掉尾斜杠会退化成 "C:"，那是「当前盘上的相对路径」，
+		// 语义完全不同。允许根目录是整块盘时必须保留斜杠。
+		if !isVolumeRootPrefix(trimmed) {
+			cleaned = trimmed
+		}
 	}
 	return cleaned, nil
+}
+
+// isVolumeRootPrefix 判断去掉尾斜杠后是否只剩盘符（"C:"）。
+func isVolumeRootPrefix(pathValue string) bool {
+	if len(pathValue) != 2 || pathValue[1] != ':' {
+		return false
+	}
+	driveLetter := pathValue[0]
+	return (driveLetter >= 'a' && driveLetter <= 'z') || (driveLetter >= 'A' && driveLetter <= 'Z')
 }
 
 // EqualPathFold 按 Windows 语义比较两个已规范化路径（大小写不敏感）。

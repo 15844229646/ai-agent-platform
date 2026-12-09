@@ -1,0 +1,179 @@
+package project
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/security"
+)
+
+// CreateInput 是创建项目的输入。
+//
+// 与 POST /projects 的请求体对应；本阶段不暴露 HTTP，仅由后续 handler 组装。
+type CreateInput struct {
+	Name          string
+	Description   string
+	RootPath      string
+	TestCommand   string
+	DefaultBranch string
+}
+
+// Service 提供项目领域操作。
+type Service struct {
+	db      *sql.DB
+	store   *Store
+	checker *security.PathChecker
+	now     func() time.Time
+}
+
+// NewService 创建服务。
+//
+// checker 必须非空：没有它就无法判断路径是否在 allowed_roots 内，
+// 静默放行会直接击穿路径白名单。空 allowed_roots 在 NewPathChecker 阶段就已被拒绝。
+//
+// Hub 侧应使用 NewPathChecker(roots, false) 构造 —— 项目登记只做词法授权，
+// 解析符号链接会引入不必要的文件系统访问；AuthorizeLexical 不做解析，
+// 两边保持一致才能避免「校验用的路径」与「根目录的形态」不一致。
+func NewService(db *sql.DB, checker *security.PathChecker) (*Service, error) {
+	if db == nil {
+		return nil, errors.New("project service requires a database")
+	}
+	if checker == nil {
+		return nil, errors.New("project service requires a path checker")
+	}
+	return &Service{
+		db:      db,
+		store:   NewStore(db),
+		checker: checker,
+		now:     time.Now,
+	}, nil
+}
+
+// Create 登记一个项目。
+//
+// 流程（docs/api-design.md 2.2）：
+//  1. 校验名称
+//  2. 词法路径授权：PathChecker.AuthorizeLexical（不接触文件系统）
+//  3. 得到规范化路径，派生 root_path_key
+//  4. 预查重（友好错误）；数据库唯一索引是最终保障
+//  5. 单事务插入
+//
+// 不检查目录是否存在，也不执行 git —— Hub 不碰项目目录。
+// 因此「创建成功」只表示路径格式合法且在白名单内，不表示 Worker 已确认可用。
+func (service *Service) Create(ctx context.Context, input CreateInput) (*Project, error) {
+	name, err := normalizeName(input.Name)
+	if err != nil {
+		return nil, err
+	}
+
+	rawRootPath := strings.TrimSpace(input.RootPath)
+	if strings.ContainsRune(rawRootPath, 0) {
+		return nil, fmt.Errorf("%w: path contains NUL", ErrInvalidProjectPath)
+	}
+
+	normalizedRootPath, err := service.checker.AuthorizeLexical(rawRootPath)
+	if err != nil {
+		return nil, mapPathError(err)
+	}
+	rootPathKey := RootPathKey(normalizedRootPath)
+
+	existing, err := service.store.FindByRootPathKey(ctx, rootPathKey)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return nil, fmt.Errorf("%w: root path already registered", ErrProjectAlreadyExists)
+	}
+
+	defaultBranch := strings.TrimSpace(input.DefaultBranch)
+	if defaultBranch == "" {
+		defaultBranch = defaultBranchName
+	}
+
+	now := service.now().UTC()
+	projectRecord := Project{
+		ID:            domain.NewID(),
+		Name:          name,
+		Description:   strings.TrimSpace(input.Description),
+		RootPath:      normalizedRootPath,
+		RootPathKey:   rootPathKey,
+		Status:        StatusActive,
+		TestCommand:   strings.TrimSpace(input.TestCommand),
+		DefaultBranch: defaultBranch,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin project creation: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := service.store.Insert(ctx, tx, projectRecord); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit project creation: %w", err)
+	}
+
+	return &projectRecord, nil
+}
+
+// RootPathKey 从 AuthorizeLexical 返回的规范化路径派生唯一键。
+//
+// 规则（docs/database-design.md 2.1）：小写 + 正斜杠 + 去尾斜杠。
+// 入参必须已经是规范化形式 —— 规范化只做一次，避免两处算法分歧导致
+// 「校验用的路径」与「唯一键的来源」不是同一个值。
+//
+// 统一转小写是 Windows 优先的取舍：Linux 上大小写不同的目录会被判为重复。
+// 这是设计文档的明确选择（COLLATE NOCASE 不可靠），已在审计报告中记录。
+func RootPathKey(normalizedPath string) string {
+	return strings.ToLower(normalizedPath)
+}
+
+// normalizeName 去掉首尾空白并校验名称。
+func normalizeName(rawName string) (string, error) {
+	name := strings.TrimSpace(rawName)
+	if name == "" {
+		return "", fmt.Errorf("%w: name must not be empty", ErrInvalidProjectName)
+	}
+	if utf8.RuneCountInString(name) > maxProjectNameRunes {
+		return "", fmt.Errorf("%w: name exceeds %d characters", ErrInvalidProjectName, maxProjectNameRunes)
+	}
+	for _, character := range name {
+		if character < 0x20 || character == 0x7f {
+			return "", fmt.Errorf("%w: name must not contain control characters", ErrInvalidProjectName)
+		}
+	}
+	return name, nil
+}
+
+// mapPathError 把 security 包的路径错误映射成项目领域错误。
+//
+// 刻意不保留原始错误消息：security 的错误里带完整 target path，
+// 而路径属于本地环境信息，不应出现在返回给调用方的错误里。
+func mapPathError(err error) error {
+	switch {
+	case errors.Is(err, security.ErrPathOutsideRoots):
+		// 授权失败必须与普通参数错误区分：前者 403，后者 422。
+		return ErrProjectPathOutsideAllowedRoots
+	case errors.Is(err, security.ErrPathEmpty):
+		return fmt.Errorf("%w: path must not be empty", ErrInvalidProjectPath)
+	case errors.Is(err, security.ErrPathNotAbsolute):
+		return fmt.Errorf("%w: path must be absolute", ErrInvalidProjectPath)
+	case errors.Is(err, security.ErrPathContainsParentRef):
+		return fmt.Errorf("%w: parent directory reference is not allowed", ErrInvalidProjectPath)
+	case errors.Is(err, security.ErrPathIsUNC):
+		return fmt.Errorf("%w: UNC and device paths are not allowed", ErrInvalidProjectPath)
+	default:
+		return fmt.Errorf("%w: path normalization failed", ErrInvalidProjectPath)
+	}
+}
