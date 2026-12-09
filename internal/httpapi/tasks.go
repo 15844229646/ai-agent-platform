@@ -126,6 +126,9 @@ func (server *Server) writeTaskError(
 	case errors.Is(err, execution.ErrTaskNotFound):
 		writeError(responseWriter, http.StatusNotFound, codeTaskNotFound,
 			"task not found", nil)
+	case errors.Is(err, execution.ErrExecutionNotFound):
+		writeError(responseWriter, http.StatusNotFound, codeExecutionNotFound,
+			"execution not found", nil)
 	case errors.Is(err, execution.ErrProjectNotActive):
 		writeError(responseWriter, http.StatusConflict, codeProjectStatusConflict,
 			"project is not active; cannot create tasks", nil)

@@ -29,6 +29,7 @@ const (
 	codeProjectPathForbidden  = "project_path_forbidden"
 	codeProjectStatusConflict = "project_status_conflict"
 	codeTaskNotFound          = "task_not_found"
+	codeExecutionNotFound     = "execution_not_found"
 	codeProjectUnavailable    = "service_unavailable"
 	codeRequestCancelled      = "request_cancelled"
 	codeInternalError         = "internal_error"

@@ -95,6 +95,7 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 403 | `project_path_forbidden` | **项目接口**：`root_path` 不在 `allowed_roots` 内 |
 | 404 | `project_not_found` | **项目接口**：项目不存在（含非法 ID） |
 | 404 | `task_not_found` | **任务接口**：任务不存在，或不属于 URL 中指定的项目 |
+| 404 | `execution_not_found` | **执行资源接口（A2-5-2 起）**：执行轮次不存在，或不属于 URL 中指定的任务 |
 | 409 | `project_already_exists` | **项目接口**：`root_path_key` 重复 |
 | 409 | `project_status_conflict` | **项目接口**：归档是终态；PATCH 试图设置 `archived` |
 | 503 | `service_unavailable` | **项目接口**：未配置 `allowed_roots`，项目服务不可用 |
