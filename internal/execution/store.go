@@ -165,7 +165,24 @@ func (store *Store) FindActiveByTask(ctx context.Context, taskID string) (*Recor
 
 // FindByID 按主键读取。
 func (store *Store) FindByID(ctx context.Context, executionID string) (*Record, error) {
-	row := store.db.QueryRowContext(ctx, `
+	return store.findByID(ctx, store.db, executionID)
+}
+
+// FindByIDTx 在事务内按主键读取。
+func (store *Store) FindByIDTx(
+	ctx context.Context, tx *sql.Tx, executionID string,
+) (*Record, error) {
+	return store.findByID(ctx, tx, executionID)
+}
+
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (store *Store) findByID(
+	ctx context.Context, queryer rowQueryer, executionID string,
+) (*Record, error) {
+	row := queryer.QueryRowContext(ctx, `
 		SELECT `+recordColumns+` FROM task_executions WHERE id = ?`, executionID)
 
 	record, err := scanRecord(row)

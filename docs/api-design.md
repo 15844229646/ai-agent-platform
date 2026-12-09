@@ -18,7 +18,7 @@ Base URL：`http://127.0.0.1:8765/api/v1`
 | 前缀 | 鉴权 | 使用者 |
 |---|---|---|
 | `/api/v1/workers/pairing`、`/api/v1/workers/pair` | 配对凭证（`pair_` 前缀，一次性） | 管理员 / 新 Worker |
-| `/api/v1/worker/heartbeat` | `Authorization: Bearer <worker_token>` | 已配对 Worker |
+| `/api/v1/worker/heartbeat`、`/api/v1/worker/tasks/claim`、`/api/v1/worker/executions/{id}/*` | `Authorization: Bearer <worker_token>` | 已配对 Worker |
 | `/api/v1/workers*`（其余管理接口） | 无 Token（本机回环 + Host/Origin） | 控制台 |
 | `/api/v1/worker/enroll` 等目标路径 | 计划中，尚未注册 | — |
 | `/api/v1/*`（控制台） | 无 Token，强制 Host + Origin 校验 | 控制台 |
@@ -79,7 +79,7 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 |---|---|---|
 | 400 | `invalid_request` | JSON 解析失败、字段类型错、缺必填、`root_path` 修改尝试 |
 | 401 | `unauthorized` | Token 缺失/格式错/哈希不匹配 |
-| 401 | `token_revoked` | Token 正确但 Agent 已停用或已轮换 |
+| 401 | `token_revoked` | Token 正确但 Agent 已停用或已轮换（**Worker 端点不区分原因，统一返回 `unauthorized`**） |
 | 403 | `forbidden` | 路径不在白名单、Agent 无权操作该任务 |
 | 403 | `origin_forbidden` | Host / Origin 不在允许集合（含 DNS rebinding） |
 | 404 | `not_found` | 资源不存在 |
@@ -89,6 +89,7 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 409 | `execution_ended` | 该 execution 已结束（**旧轮次的迟到上报**） |
 | 409 | `execution_mismatch` | 上报的 `execution_id` 不是任务当前轮次 |
 | 409 | `not_lease_holder` | claim_token 与 execution 记录不匹配 |
+| 409 | `cancel_requested` | **Worker 生命周期**：任务已请求取消，续租被拒 |
 | 409 | `duplicate_decided` | 审批已被决策（幂等返回时用 200，见 4.10） |
 | 409 | `agent_name_taken` | Agent 名称已存在且未停用 |
 | 409 | `enrollment_used` | 配对凭据已用尽 |
@@ -1000,93 +1001,40 @@ POST /api/v1/tasks/{id}/review/reject
 
 ## 4. Worker 端点
 
+阶段 2-A2-6 / 2-A2-7 已实现 4.1 ~ 4.4。4.5 之后仍是设计稿，尚未注册（当前返回 501）。
+
 ### 4.1 首次配对
 
-```http
-POST /api/v1/worker/enroll
-{
-  "enrollment_token": "enr_...",
-  "name": "worker-desktop-01",
-  "machine_id": "9f2c...",
-  "agent_type": "opencode",
-  "capabilities": {
-    "opencode_version": "2.2.5",
-    "models": ["commandcode/deepseek/deepseek-v4.1-flash"],
-    "max_concurrency": 1,
-    "local_allowed_roots": ["D:\\.AcmpJob"]
-  }
-}
-```
+配对接口位于管理面（`/api/v1/workers/pairing`、`/api/v1/workers/pair`），完整字段、有效期与错误码见 **§5 Worker 身份与配对**。配对成功后返回 `agent_` 前缀的 Worker Token，明文只出现一次。
 
-响应（明文 Token 仅此一次）：
-
-```json
-{
-  "agent_id": "01937...",
-  "agent_token": "agent_Xk9mN2pQ...",
-  "token_issued_at": "2026-12-08T03:14:15.926Z",
-  "policy": {
-    "allowed_roots": ["D:/.AcmpJob"],
-    "policy_version": 3,
-    "lease_seconds": 300,
-    "heartbeat_interval_seconds": 10,
-    "poll_interval_seconds": 5
-  }
-}
-```
-
-- 同 `name` 且该 Agent 未停用 → `409 agent_name_taken`（**不重置 Token**）。
-- 同 `name` 且已停用（`token_hash=''`）→ 接管该行，保留 `agent_id` 与历史归属。
-- 每次成功配对写一条 `enrollment_usages`。
-
-### 4.2 心跳与续租
+### 4.2 心跳
 
 ```http
 POST /api/v1/worker/heartbeat
-{
-  "status": "idle|busy",
-  "current_task_id": "01937...",
-  "current_execution_id": "01937...",
-  "claim_token": "ct_..."
-}
+Authorization: Bearer agent_...
+{ "version": "0.1.0", "runtime": "opencode", "runtime_version": "2.2.5" }
 ```
-
-**没有 `agent_id` 字段**——身份来自 Token。
 
 响应：
 
 ```json
-{
-  "server_time": "2026-12-08T03:14:15.926Z",
-  "disabled": false,
-  "lease_renewed": true,
-  "lease_expires_at": "2026-12-08T03:19:15.926Z",
-  "abandon_task_ids": [],
-  "cancel_task_ids": ["01937..."],
-  "pending_approval_ids": ["01937..."],
-  "policy": { "allowed_roots": ["D:/.AcmpJob"], "policy_version": 3 },
-  "poll_after_seconds": 5
-}
+{ "status": "ok", "server_time": "2026-12-09T04:00:10.000Z", "worker_id": "01937..." }
 ```
 
-续租校验顺序（任一失败即不续租，并把任务放进 `abandon_task_ids`）：
-
-1. 无 `current_task_id` → 纯心跳，只更新 `last_seen`。
-2. 任务存在。
-3. `tasks.agent_id` == Token 对应的 agent_id。
-4. `tasks.current_execution_id` == 请求的 `current_execution_id`。
-5. 该 execution `status='active'` 且 `claim_token_hash == SHA256(claim_token)`。
-6. `tasks.status ∈ (claimed, running, waiting_approval)`（`review` 已结束，不再续租）。
-7. 全部通过 → `lease_expires_at = now + lease_seconds`，`heartbeat_at = now`。
-
-Worker 收到 `abandon_task_ids` 含当前任务：杀子进程树，丢弃结果，**不再上报**。
+- 身份只来自 Bearer Token，请求体出现 `worker_id` / `agent_id` 会被严格 JSON 拒绝（400）。
+- 只更新 `last_seen`、`status='online'` 与 `capabilities_json`；**不续租、不写审计**。
+- 设备在线（心跳）与任务租约（Lease）是两件独立的事，前者不能替代后者。
+- disabled / revoked / 错误 Token 一律 401。
 
 ### 4.3 领取任务
 
 ```http
 POST /api/v1/worker/tasks/claim
-{ "capacity": 1 }
+Authorization: Bearer agent_...
+{ "supported_models": ["commandcode/deepseek/deepseek-v4.1-flash"] }
 ```
+
+请求体可省略；`supported_models` 为空表示不限制模型。Worker 身份只取认证上下文，请求体没有 `agent_id` / `worker_id` 字段。
 
 无任务：`200 {"claim": null, "poll_after_seconds": 5}`。
 
@@ -1099,7 +1047,7 @@ POST /api/v1/worker/tasks/claim
     "execution_id": "01937...",
     "claim_token": "ct_9f8e...",
     "attempt_no": 1,
-    "lease_expires_at": "2026-12-08T03:19:15.926Z",
+    "lease_expires_at": "2026-12-09T04:05:00.000Z",
     "task": {
       "title": "...",
       "description": "...",
@@ -1110,7 +1058,7 @@ POST /api/v1/worker/tasks/claim
     "project": {
       "id": "01937...",
       "name": "ai-agent-platform",
-      "root_path": "D:\\.AcmpJob\\ai-agent-platform",
+      "root_path": "示例根路径",
       "test_command": "go build ./...",
       "default_branch": "main"
     }
@@ -1118,45 +1066,61 @@ POST /api/v1/worker/tasks/claim
 }
 ```
 
-`claim_token` 明文只在此响应出现一次，Hub 只存 `SHA256(claim_token)`。
+- `claim_token` 明文只在此响应出现一次，Hub 只存 `SHA256(claim_token)`。
+- `project.root_path` 属于本地执行信息，只返回给实际领取到该任务的已认证 Worker；任务列表等接口不返回。
+- 候选任务只取 `status='pending'`、`cancel_requested=0`、项目 `status='active'`；模型过滤与所有权占位在现有 Claim 事务内完成。
+- 并发领取同一任务只有一个成功；竞争失败方得到 `claim: null`。
 
-领取的服务端顺序与 `model_unavailable` 处理见 `architecture.md` 5.1（含完整伪代码）。关键点：
-
-- **先按模型能力过滤候选任务**，而不是先领再回滚。
-- 模型不支持的任务走「标记失败」路径，**不消耗 `attempt_count`**，也不会出现「回滚后又改同一行」的矛盾。
-
-### 4.4 状态上报
+### 4.4 执行生命周期
 
 ```http
-POST /api/v1/worker/tasks/{id}/status
-{
-  "execution_id": "01937...",
-  "claim_token": "ct_...",
-  "status": "running",
-  "result_summary": "",
-  "error_message": "",
-  "error_code": ""
-}
+POST /api/v1/worker/executions/{executionID}/start
+POST /api/v1/worker/executions/{executionID}/renew
+POST /api/v1/worker/executions/{executionID}/complete
+POST /api/v1/worker/executions/{executionID}/fail
+POST /api/v1/worker/executions/{executionID}/release
+Authorization: Bearer agent_...
+X-Execution-Claim-Token: ct_...
 ```
 
-校验顺序（每条对应一个错误码）：
+请求体：
 
-| # | 校验 | 失败码 |
+- `complete`：`{ "result_summary": "..." }`（可选，≤ 8000 字符，入库前 `security.Redact`）
+- `fail`：`{ "error_code": "build_failed", "error_message": "..." }`（`error_code` 必填 ≤ 100；`error_message` ≤ 4000 且脱敏）
+- `release`：`{ "reason": "..." }`（可选，默认 `worker_release`，≤ 200 且脱敏）
+- `start` / `renew`：空请求体
+
+| 操作 | 前置 | 效果 |
 |---|---|---|
-| 1 | 任务存在 | 404 `not_found` |
-| 2 | execution 存在且 `task_id` 匹配 | 409 `execution_mismatch` |
-| 3 | execution `status='active'` | 409 `execution_ended` |
-| 4 | `SHA256(claim_token)` 匹配 | 409 `not_lease_holder` |
-| 5 | 租约未过期 | 409 `lease_expired` |
-| 6 | 状态机允许 `current → target` | 409 `invalid_transition` |
+| start | execution 属于该 Worker、token 匹配、`active`、未过期；任务 `claimed` | 任务 → `running`，写 `started_at` |
+| renew | 同上，且任务未请求取消 | 只更新 `lease_expires_at`，不写审计 |
+| complete | 同上 | 复用 Complete 决策：取消优先，否则任务 → `review` 并结束 execution |
+| fail | 同上 | 复用 Fail 决策：取消优先，否则任务 → `failed` |
+| release | 同上 | 复用 Release 决策：取消优先，否则任务 → `pending`，execution `abandoned` |
 
-副作用：
+授权判定顺序（`verifyWorkerExecution`）：
 
-- 进 `running`：写 `execution.started_at`（首次）、`tasks.started_at`。
-- 进 `review`：**结束该 execution**（`status='ended'`, `outcome='review'`, `ended_at`）。租约随 execution 结束而失效——判定依据统一为 `execution.status='ended'`，不依赖租约时间戳比较，避免「时间刚好卡在边界」的歧义。`tasks.finished_at` **不写**（验收前不算完成）。
-- 进 `failed` / `cancelled`：结束 execution，并写 `tasks.finished_at`。
+1. execution 存在；
+2. `execution.agent_id` == 认证 Worker，否则按 404 处理（不泄露其他 Worker 的轮次）；
+3. `security.VerifyToken(claim_token, claim_token_hash)` 常量时间比较；
+4. execution 仍 `active`；
+5. 租约未过期。
 
-> 为什么不用「把 `lease_expires_at` 设成过去时间」来表达结束：那会让「已结束」和「刚好过期」两种状态无法区分。`status='ended'` 是明确的、可索引的、无歧义的判定条件。
+Token 与归属通过后，`task_id` 一律取自 `execution.task_id`，客户端无法指定或替换 Task ID。所有状态变更与审批取消在同一 `WriteTx` 内完成；事件在 Commit 后发布。
+
+| HTTP | 错误码 | 含义 |
+|---|---|---|
+| 401 | `unauthorized` | Worker Token 缺失/无效/被禁用/已撤销 |
+| 404 | `execution_not_found` | execution 不存在或不属于该 Worker |
+| 400 | `invalid_request` | 缺少 `X-Execution-Claim-Token`，或请求体不合法/超长 |
+| 409 | `not_lease_holder` | Claim Token 不匹配 |
+| 409 | `execution_ended` | execution 已结束（重复提交/旧轮次） |
+| 409 | `lease_expired` | 租约已过期，不能续租或结束 |
+| 409 | `cancel_requested` | 任务已请求取消，续租被拒 |
+| 409 | `invalid_transition` | 任务状态机不允许本次转换 |
+
+**任务已取消**：Worker 续租会收到 `409 cancel_requested`，应停止执行；随后 `complete` / `fail` / `release` 按「取消优先」结束，任务保持 `cancelled`。本阶段不实现主动推送取消事件，长轮询留待后续阶段。
+
 
 ### 4.5 日志上报
 

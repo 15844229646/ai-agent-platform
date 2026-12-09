@@ -78,6 +78,17 @@ type ClaimResult struct {
 	ClaimToken     string
 	LeaseExpiresAt time.Time
 	Model          string
+
+	// 执行所需的项目/任务信息，只返回给实际领取到该任务的 Worker。
+	TaskTitle       string
+	TaskDescription string
+	ApprovalMode    string
+	ReviewNote      string
+	ProjectID       string
+	ProjectName     string
+	RootPath        string
+	TestCommand     string
+	DefaultBranch   string
 }
 
 // Claim 领取一个任务并创建执行轮次。
@@ -222,21 +233,39 @@ func (service *Service) Claim(ctx context.Context, agentID string, supportedMode
 	})
 
 	return &ClaimResult{
-		TaskID:         candidate.TaskID,
-		ExecutionID:    executionID,
-		AttemptNo:      attemptNo,
-		ClaimToken:     claimToken,
-		LeaseExpiresAt: leaseExpiresAt,
-		Model:          candidate.Model,
+		TaskID:          candidate.TaskID,
+		ExecutionID:     executionID,
+		AttemptNo:       attemptNo,
+		ClaimToken:      claimToken,
+		LeaseExpiresAt:  leaseExpiresAt,
+		Model:           candidate.Model,
+		TaskTitle:       candidate.TaskTitle,
+		TaskDescription: candidate.TaskDescription,
+		ApprovalMode:    candidate.ApprovalMode,
+		ReviewNote:      candidate.ReviewNote,
+		ProjectID:       candidate.ProjectID,
+		ProjectName:     candidate.ProjectName,
+		RootPath:        candidate.RootPath,
+		TestCommand:     candidate.TestCommand,
+		DefaultBranch:   candidate.DefaultBranch,
 	}, nil
 }
 
 // claimCandidate 是领取候选。
 type claimCandidate struct {
-	TaskID       string
-	Model        string
-	AttemptCount int
-	MaxAttempts  int
+	TaskID          string
+	Model           string
+	AttemptCount    int
+	MaxAttempts     int
+	TaskTitle       string
+	TaskDescription string
+	ApprovalMode    string
+	ReviewNote      string
+	ProjectID       string
+	ProjectName     string
+	RootPath        string
+	TestCommand     string
+	DefaultBranch   string
 }
 
 // findClaimCandidate 按优先级与模型能力选出可领取的任务。
@@ -252,7 +281,9 @@ func (service *Service) findClaimCandidate(ctx context.Context, supportedModels 
 	unrestricted := len(supportedModels) == 0
 
 	query := `
-		SELECT t.id, t.model, t.attempt_count, t.max_attempts
+		SELECT t.id, t.model, t.attempt_count, t.max_attempts,
+		       t.title, t.description, t.approval_mode, t.review_note,
+		       t.project_id, p.name, p.root_path, p.test_command, p.default_branch
 		  FROM tasks AS t
 		  JOIN projects AS p ON p.id = t.project_id
 		 WHERE t.status = 'pending'
@@ -276,7 +307,12 @@ func (service *Service) findClaimCandidate(ctx context.Context, supportedModels 
 	row := service.db.QueryRowContext(ctx, query, args...)
 
 	var candidate claimCandidate
-	err := row.Scan(&candidate.TaskID, &candidate.Model, &candidate.AttemptCount, &candidate.MaxAttempts)
+	err := row.Scan(
+		&candidate.TaskID, &candidate.Model, &candidate.AttemptCount, &candidate.MaxAttempts,
+		&candidate.TaskTitle, &candidate.TaskDescription, &candidate.ApprovalMode,
+		&candidate.ReviewNote, &candidate.ProjectID, &candidate.ProjectName,
+		&candidate.RootPath, &candidate.TestCommand, &candidate.DefaultBranch,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -290,6 +326,22 @@ func (service *Service) findClaimCandidate(ctx context.Context, supportedModels 
 func (service *Service) MarkRunning(
 	ctx context.Context, taskID, executionID, claimTokenHash string,
 ) error {
+	return service.markRunningWith(ctx, executionID, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		if _, err := service.store.VerifyClaimToken(
+			ctx, tx, taskID, executionID, claimTokenHash, now); err != nil {
+			return "", err
+		}
+		return taskID, nil
+	})
+}
+
+// markRunningWith 在单事务内完成归属校验与 claimed → running。
+// verify 返回执行轮次所属的 task_id，调用方不能自报。
+func (service *Service) markRunningWith(
+	ctx context.Context, executionID string, verify executionVerifier,
+) error {
 	now := service.now().UTC()
 
 	tx, err := database.WriteTx(ctx, service.db)
@@ -298,7 +350,8 @@ func (service *Service) MarkRunning(
 	}
 	defer tx.Rollback()
 
-	if _, err := service.store.VerifyClaimToken(ctx, tx, taskID, executionID, claimTokenHash, now); err != nil {
+	taskID, err := verify(ctx, tx, now)
+	if err != nil {
 		return err
 	}
 
@@ -339,6 +392,18 @@ func (service *Service) MarkRunning(
 func (service *Service) RenewLease(
 	ctx context.Context, executionID, claimTokenHash string,
 ) (time.Time, error) {
+	return service.renewLeaseWith(ctx, executionID, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		return claimTokenHash, nil
+	})
+}
+
+// renewLeaseWith 在单事务内完成归属校验与续租。
+// verify 返回存储的 claim token 哈希，调用方不能自行指定比对对象。
+func (service *Service) renewLeaseWith(
+	ctx context.Context, executionID string, verify executionVerifier,
+) (time.Time, error) {
 	now := service.now().UTC()
 	newExpiry := now.Add(time.Duration(service.config.LeaseSeconds) * time.Second)
 
@@ -348,6 +413,10 @@ func (service *Service) RenewLease(
 	}
 	defer tx.Rollback()
 
+	claimTokenHash, err := verify(ctx, tx, now)
+	if err != nil {
+		return time.Time{}, err
+	}
 	if err := service.store.Renew(ctx, tx, executionID, claimTokenHash, newExpiry, now); err != nil {
 		return time.Time{}, err
 	}
@@ -383,9 +452,15 @@ type endExecutionOutcome struct {
 func (service *Service) ReleaseExecution(
 	ctx context.Context, taskID, executionID, claimTokenHash, reason string,
 ) error {
-	return service.endExecution(ctx, taskID, executionID, claimTokenHash, func(
-		current task.Status, cancelRequested bool, attemptCount, maxAttempts int,
-	) endExecutionOutcome {
+	return service.endExecution(ctx, taskID, executionID, claimTokenHash,
+		releaseExecutionDecision(reason))
+}
+
+// releaseExecutionDecision 是 Release 的领域决策：取消优先，否则回 pending。
+func releaseExecutionDecision(reason string) func(
+	current task.Status, cancelRequested bool, attemptCount, maxAttempts int,
+) endExecutionOutcome {
+	return func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome {
 		if cancelRequested {
 			return endExecutionOutcome{
 				TaskStatus:       task.StatusCancelled,
@@ -401,7 +476,7 @@ func (service *Service) ReleaseExecution(
 			FinalizeTask:     false,
 			Reason:           reason,
 		}
-	})
+	}
 }
 
 // CompleteExecution 把执行轮次正常结束并让任务进入 review。
@@ -413,23 +488,27 @@ func (service *Service) CompleteExecution(
 ) error {
 	return service.endExecutionWithSummary(
 		ctx, taskID, executionID, claimTokenHash, resultSummary,
-		func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome {
-			if cancelRequested {
-				// 执行完了但已被取消：以取消为准
-				return endExecutionOutcome{
-					TaskStatus:       task.StatusCancelled,
-					ExecutionOutcome: OutcomeCancelled,
-					FinalizeTask:     true,
-					Reason:           "cancelled_before_complete",
-				}
-			}
-			return endExecutionOutcome{
-				TaskStatus:       task.StatusReview,
-				ExecutionOutcome: OutcomeReview,
-				FinalizeTask:     false,
-				Reason:           "completed",
-			}
-		})
+		completeExecutionDecision)
+}
+
+// completeExecutionDecision 是 Complete 的领域决策：取消优先，否则进 review。
+func completeExecutionDecision(
+	current task.Status, cancelRequested bool, attemptCount, maxAttempts int,
+) endExecutionOutcome {
+	if cancelRequested {
+		return endExecutionOutcome{
+			TaskStatus:       task.StatusCancelled,
+			ExecutionOutcome: OutcomeCancelled,
+			FinalizeTask:     true,
+			Reason:           "cancelled_before_complete",
+		}
+	}
+	return endExecutionOutcome{
+		TaskStatus:       task.StatusReview,
+		ExecutionOutcome: OutcomeReview,
+		FinalizeTask:     false,
+		Reason:           "completed",
+	}
 }
 
 // FailExecution 结束轮次并让任务失败。
@@ -438,24 +517,31 @@ func (service *Service) FailExecution(
 ) error {
 	return service.endExecutionWithSummary(
 		ctx, taskID, executionID, claimTokenHash, "",
-		func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome {
-			if cancelRequested {
-				return endExecutionOutcome{
-					TaskStatus:       task.StatusCancelled,
-					ExecutionOutcome: OutcomeCancelled,
-					FinalizeTask:     true,
-					Reason:           "cancelled_before_fail",
-				}
-			}
+		failExecutionDecision(errorCode, errorMessage))
+}
+
+// failExecutionDecision 是 Fail 的领域决策：取消优先，否则任务失败。
+func failExecutionDecision(errorCode, errorMessage string) func(
+	current task.Status, cancelRequested bool, attemptCount, maxAttempts int,
+) endExecutionOutcome {
+	return func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome {
+		if cancelRequested {
 			return endExecutionOutcome{
-				TaskStatus:       task.StatusFailed,
-				ExecutionOutcome: OutcomeFailed,
-				ErrorCode:        errorCode,
-				ErrorMessage:     errorMessage,
+				TaskStatus:       task.StatusCancelled,
+				ExecutionOutcome: OutcomeCancelled,
 				FinalizeTask:     true,
-				Reason:           "failed",
+				Reason:           "cancelled_before_fail",
 			}
-		})
+		}
+		return endExecutionOutcome{
+			TaskStatus:       task.StatusFailed,
+			ExecutionOutcome: OutcomeFailed,
+			ErrorCode:        errorCode,
+			ErrorMessage:     errorMessage,
+			FinalizeTask:     true,
+			Reason:           "failed",
+		}
+	}
 }
 
 // endExecution 是结束路径的公共实现（不含 result_summary 变更）。
@@ -475,6 +561,24 @@ func (service *Service) endExecutionWithSummary(
 	ctx context.Context, taskID, executionID, claimTokenHash, resultSummary string,
 	decide func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome,
 ) error {
+	return service.endExecutionWithVerifier(ctx, executionID, resultSummary, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		if _, err := service.store.VerifyClaimToken(
+			ctx, tx, taskID, executionID, claimTokenHash, now); err != nil {
+			return "", err
+		}
+		return taskID, nil
+	}, decide)
+}
+
+// endExecutionWithVerifier 与 endExecutionWithSummary 相同，但归属校验由调用方提供。
+// verify 必须返回执行轮次所属的 task_id（来自数据库，不接受客户端自报）。
+func (service *Service) endExecutionWithVerifier(
+	ctx context.Context, executionID, resultSummary string,
+	verify executionVerifier,
+	decide func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome,
+) error {
 	now := service.now().UTC()
 
 	tx, err := database.WriteTx(ctx, service.db)
@@ -483,9 +587,9 @@ func (service *Service) endExecutionWithSummary(
 	}
 	defer tx.Rollback()
 
-	// 1) 校验三元归属：task_id + execution_id + claim token 必须互相匹配。
-	//    这一步同时拒绝「旧 execution 操作新 execution」与「跨任务操作」。
-	if _, err := service.store.VerifyClaimToken(ctx, tx, taskID, executionID, claimTokenHash, now); err != nil {
+	// 1) 归属校验（含 worker / tell / 租约，由 verify 决定）。
+	taskID, err := verify(ctx, tx, now)
+	if err != nil {
 		return err
 	}
 

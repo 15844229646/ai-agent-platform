@@ -102,6 +102,17 @@ func New(
 		})
 		router.Route("/worker", func(router chi.Router) {
 			router.With(server.workerAuth).Post("/heartbeat", server.handleWorkerHeartbeat)
+			router.With(server.workerAuth).Post("/tasks/claim", server.handleWorkerClaimTask)
+			router.With(server.workerAuth).Post("/executions/{executionID}/start",
+				server.handleWorkerStartExecution)
+			router.With(server.workerAuth).Post("/executions/{executionID}/renew",
+				server.handleWorkerRenewExecution)
+			router.With(server.workerAuth).Post("/executions/{executionID}/complete",
+				server.handleWorkerCompleteExecution)
+			router.With(server.workerAuth).Post("/executions/{executionID}/fail",
+				server.handleWorkerFailExecution)
+			router.With(server.workerAuth).Post("/executions/{executionID}/release",
+				server.handleWorkerReleaseExecution)
 			router.HandleFunc("/*", notImplemented("worker endpoints"))
 		})
 		router.Route("/dashboard", func(router chi.Router) {
