@@ -527,6 +527,7 @@ GET   /api/v1/projects/{id}/tasks?status=&limit=&offset=  ✅ 已实现（2-A2-4
 GET   /api/v1/projects/{id}/tasks/{taskID}                ✅ 已实现（2-A2-4，含 executions）
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/steps  ✅ 已实现（2-A2-5-2）
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/logs   ✅ 已实现（2-A2-5-3）
+GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/commands ✅ 已实现（2-A2-5-4）
 GET   /api/v1/tasks/{id}
 GET   /api/v1/tasks/{id}/executions                     所有执行轮次
 GET   /api/v1/tasks/{id}/executions/{executionId}       单个轮次详情
@@ -542,7 +543,7 @@ GET   /api/v1/tasks/{id}/approvals?execution_id=
 POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 ```
 
-> 除项目下的创建 / 列表 / 详情与执行步骤、日志查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
+> 除项目下的创建 / 列表 / 详情与执行步骤、日志、命令查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
 
 ### 3.1 创建（已实现，阶段 2-A2-3）
 
@@ -761,6 +762,52 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/logs?af
 - 归属链 `project → task → execution` 的三级校验与日志查询在**同一个 `database.ReadTx`** 内完成；查询使用校验过的 `execution_id`，不信任日志表冗余的 `task_id`。
 - 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含日志内容。
 - **响应脱敏**：返回前对 `content` 应用 `security.Redact`（`sk-`、`Bearer`、`api_key`/`access_token`/`secret_key` 赋值、`agent_`、`ct_`、`enr_`、`mcp_`、`.env` 行）。脱敏只影响响应，不修改数据库原文；写入侧脱敏仍由后续 Worker 上报阶段负责。
+- 只读：不写入、不更新状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
+
+### 3.2.3 执行命令（已实现，阶段 2-A2-5-4）
+
+```http
+GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/commands?limit=200&offset=0
+```
+
+| 参数 | 规则 |
+|---|---|
+| `limit` | 缺省 200；正整数；上限 500（超过按 500） |
+| `offset` | 缺省 0；负数归一为 0；非整数 → 400 |
+
+响应：
+
+```json
+{
+  "items": [
+    {
+      "id": "0193...",
+      "execution_id": "0193...",
+      "command_seq": 1,
+      "tool": "shell",
+      "command": "go test ./...",
+      "exit_code": 0,
+      "output_excerpt": "ok",
+      "started_at": "2026-12-09T04:00:00.000Z",
+      "finished_at": "2026-12-09T04:00:05.000Z",
+      "approval_id": null,
+      "decision": "approved",
+      "created_at": "2026-12-09T04:00:00.000Z"
+    }
+  ],
+  "total": 1,
+  "limit": 200,
+  "offset": 0
+}
+```
+
+- 排序固定 `command_seq ASC`；`total` 为同一 `execution_id` 下的总数，不受分页影响。
+- **不返回 `working_directory`**：它可能包含 Worker 本地用户名、盘符与项目绝对路径；本阶段直接不向外暴露，也不做 basename/截断式「伪脱敏」。将来如需展示，另行设计基于 Project 授权的相对路径 DTO。
+- **不返回 `task_id`**（冗余归属列）。
+- `command` 与 `output_excerpt` 在响应前分别应用 `security.Redact`（`sk-`、`Bearer`、API Key 赋值、`agent_`/`ct_`/`enr_`/`mcp_`、`.env` 行）。正则脱敏有覆盖范围限制，不承诺 100% 安全；数据库原文不变，写入侧仍需在 Worker 上报前脱敏。
+- `approval_id` 原样返回：可为 `null`，也可指向已不存在的审批（字段无外键）。本接口不 join 审批表，悬空 ID 不会导致查询失败。
+- 归属链 `project → task → execution` 的三级校验、列表与 `total` 查询在**同一个 `database.ReadTx`** 内完成；查询只按 `execution_id` 过滤。
+- 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含命令或输出内容。
 - 只读：不写入、不更新状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
 
 ### 3.3 取消（幂等）

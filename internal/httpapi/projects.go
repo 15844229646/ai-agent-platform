@@ -63,6 +63,8 @@ func (server *Server) registerProjectRoutes(router chi.Router) {
 			server.handleListExecutionSteps)
 		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/logs",
 			server.handleListExecutionLogs)
+		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/commands",
+			server.handleListExecutionCommands)
 	})
 }
 
