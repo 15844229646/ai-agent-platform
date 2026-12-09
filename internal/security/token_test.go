@@ -113,6 +113,18 @@ func TestRedact(t *testing.T) {
 			excludes: "9f8e7d6c5b4a3210",
 		},
 		{
+			name:     "enrollment token",
+			input:    "enroll enr_AbCdEf1234567890",
+			contains: "enr_***",
+			excludes: "AbCdEf1234567890",
+		},
+		{
+			name:     "mcp token",
+			input:    "mcp mcp_ZyXwVu9876543210",
+			contains: "mcp_***",
+			excludes: "ZyXwVu9876543210",
+		},
+		{
 			name:     "env line",
 			input:    "DEEPSEEK_API_KEY=superhiddenvalue123",
 			contains: "***",

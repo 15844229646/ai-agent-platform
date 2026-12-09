@@ -38,6 +38,16 @@ var redactPatterns = []struct {
 		replacement: "ct_***",
 	},
 	{
+		name:        "enrollment_token",
+		pattern:     regexp.MustCompile(`\benr_[A-Za-z0-9_\-]{8,}\b`),
+		replacement: "enr_***",
+	},
+	{
+		name:        "mcp_token",
+		pattern:     regexp.MustCompile(`\bmcp_[A-Za-z0-9_\-]{8,}\b`),
+		replacement: "mcp_***",
+	},
+	{
 		name:        "env_file_value",
 		pattern:     regexp.MustCompile(`(?m)^\s*([A-Z][A-Z0-9_]{2,})\s*=\s*(\S{12,})\s*$`),
 		replacement: "$1=***",

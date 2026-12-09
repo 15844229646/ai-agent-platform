@@ -526,6 +526,7 @@ POST  /api/v1/projects/{id}/tasks                         ✅ 已实现（2-A2-3
 GET   /api/v1/projects/{id}/tasks?status=&limit=&offset=  ✅ 已实现（2-A2-4）
 GET   /api/v1/projects/{id}/tasks/{taskID}                ✅ 已实现（2-A2-4，含 executions）
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/steps  ✅ 已实现（2-A2-5-2）
+GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/logs   ✅ 已实现（2-A2-5-3）
 GET   /api/v1/tasks/{id}
 GET   /api/v1/tasks/{id}/executions                     所有执行轮次
 GET   /api/v1/tasks/{id}/executions/{executionId}       单个轮次详情
@@ -541,7 +542,7 @@ GET   /api/v1/tasks/{id}/approvals?execution_id=
 POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 ```
 
-> 除项目下的创建 / 列表 / 详情与执行步骤查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
+> 除项目下的创建 / 列表 / 详情与执行步骤、日志查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
 
 ### 3.1 创建（已实现，阶段 2-A2-3）
 
@@ -722,6 +723,45 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/steps?l
 - 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，不泄漏其他资源的详情。
 - 历史 execution 只要归属真实存在即可读取；项目处于 paused / archived 不影响读取。
 - 只读：不写入、不更新状态、不发布事件；`items` 不含冗余 `task_id`。
+
+### 3.2.2 执行日志（已实现，阶段 2-A2-5-3）
+
+```http
+GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/logs?after_seq=0&limit=500
+```
+
+| 参数 | 规则 |
+|---|---|
+| `after_seq` | 排他游标，只返回 `seq > after_seq` 的日志；缺省 0；必须是非负整数（负数/非整数 → 400） |
+| `limit` | 缺省 500；上限 1000（超过按 1000）；`<=0` 或非整数 → 400 |
+
+响应：
+
+```json
+{
+  "items": [
+    {
+      "id": "0193...",
+      "execution_id": "0193...",
+      "seq": 1,
+      "level": "info",
+      "source": "worker",
+      "content": "claim acquired",
+      "created_at": "2026-12-09T04:00:00.000Z"
+    }
+  ],
+  "after_seq": 0,
+  "next_after_seq": 1,
+  "limit": 500
+}
+```
+
+- 排序固定为 `seq ASC`；SQL 条件固定为 `execution_id = ? AND seq > ?`。
+- 不使用 offset，**不返回 `total`**；`next_after_seq` 为本页最后一条的 `seq`，无记录时等于请求的 `after_seq`。客户端下次把 `next_after_seq` 作为新的 `after_seq`。
+- 归属链 `project → task → execution` 的三级校验与日志查询在**同一个 `database.ReadTx`** 内完成；查询使用校验过的 `execution_id`，不信任日志表冗余的 `task_id`。
+- 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含日志内容。
+- **响应脱敏**：返回前对 `content` 应用 `security.Redact`（`sk-`、`Bearer`、`api_key`/`access_token`/`secret_key` 赋值、`agent_`、`ct_`、`enr_`、`mcp_`、`.env` 行）。脱敏只影响响应，不修改数据库原文；写入侧脱敏仍由后续 Worker 上报阶段负责。
+- 只读：不写入、不更新状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
 
 ### 3.3 取消（幂等）
 
