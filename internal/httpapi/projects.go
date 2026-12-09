@@ -59,6 +59,8 @@ func (server *Server) registerProjectRoutes(router chi.Router) {
 		router.Post("/{projectID}/tasks", server.handleCreateTask)
 		router.Get("/{projectID}/tasks", server.handleListTasks)
 		router.Get("/{projectID}/tasks/{taskID}", server.handleGetTask)
+		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/steps",
+			server.handleListExecutionSteps)
 	})
 }
 

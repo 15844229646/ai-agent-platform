@@ -525,6 +525,7 @@ GET   /api/v1/tasks?status=&project_id=&agent_id=&cursor=&limit=
 POST  /api/v1/projects/{id}/tasks                         ✅ 已实现（2-A2-3，project_id 从 URL 取）
 GET   /api/v1/projects/{id}/tasks?status=&limit=&offset=  ✅ 已实现（2-A2-4）
 GET   /api/v1/projects/{id}/tasks/{taskID}                ✅ 已实现（2-A2-4，含 executions）
+GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/steps  ✅ 已实现（2-A2-5-2）
 GET   /api/v1/tasks/{id}
 GET   /api/v1/tasks/{id}/executions                     所有执行轮次
 GET   /api/v1/tasks/{id}/executions/{executionId}       单个轮次详情
@@ -540,7 +541,7 @@ GET   /api/v1/tasks/{id}/approvals?execution_id=
 POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 ```
 
-> 除项目下的创建 / 列表 / 详情外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
+> 除项目下的创建 / 列表 / 详情与执行步骤查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
 
 ### 3.1 创建（已实现，阶段 2-A2-3）
 
@@ -682,6 +683,45 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}
 - **模型字段的语义**：任务上的 `model` 是创建时的配置模型（空串表示用 Worker 默认）；`executions[].model` 来自 `task_executions.model`，是**该轮领取时从任务配置复制到执行轮次的快照**。两者都不是 OpenCode 回报的「实际使用模型」——实际模型上报属于后续阶段，当前不伪造。
 - **不返回** `claim_token`、`claim_token_hash`、Agent Token 或任何认证信息。
 - 只读：任务与执行轮次在同一个 `ReadTx` 内读取，不产生写操作与事件。
+
+### 3.2.1 执行步骤（已实现，阶段 2-A2-5-2）
+
+```http
+GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/steps?limit=200&offset=0
+```
+
+| 参数 | 规则 |
+|---|---|
+| `limit` | 缺省 200；正整数；上限 500（超过按 500 处理） |
+| `offset` | 缺省 0；负数归一为 0；非整数 → 400 |
+
+响应：
+
+```json
+{
+  "items": [
+    {
+      "id": "0193...",
+      "execution_id": "0193...",
+      "step_index": 0,
+      "step_name": "claimed",
+      "status": "completed",
+      "result": "",
+      "started_at": "2026-12-09T04:00:00.000Z",
+      "finished_at": null
+    }
+  ],
+  "total": 1,
+  "limit": 200,
+  "offset": 0
+}
+```
+
+- 排序固定为 `step_index ASC`。
+- 归属链 `project → task → execution` 的三级校验与 `items / total` 查询在**同一个 `database.ReadTx`** 内完成；Steps 查询只按 `execution_id` 过滤，不信任表中冗余的 `task_id`。
+- 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，不泄漏其他资源的详情。
+- 历史 execution 只要归属真实存在即可读取；项目处于 paused / archived 不影响读取。
+- 只读：不写入、不更新状态、不发布事件；`items` 不含冗余 `task_id`。
 
 ### 3.3 取消（幂等）
 
