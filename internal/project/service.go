@@ -127,6 +127,127 @@ func (service *Service) Create(ctx context.Context, input CreateInput) (*Project
 	return &projectRecord, nil
 }
 
+// Get 按 ID 返回项目。不存在时返回 ErrProjectNotFound。
+func (service *Service) Get(ctx context.Context, projectID string) (*Project, error) {
+	return service.store.FindByID(ctx, projectID)
+}
+
+// List 按状态筛选并分页返回项目，排序与边界规则见 Store.List。
+func (service *Service) List(
+	ctx context.Context, status Status, limit, offset int,
+) ([]Project, error) {
+	return service.store.List(ctx, status, limit, offset)
+}
+
+// UpdateInput 是 PATCH /projects/{id} 的业务输入。
+//
+// 用指针区分「未提供」与「提供空值」：nil 表示不修改。
+// 故意没有 RootPath / RootPathKey / DefaultBranch：
+//   - 路径在 V0.1 不可修改（docs/api-design.md 2.3）
+//   - default_branch 不在 PATCH 允许字段列表里
+//
+// 这样「Update 绕过路径授权」在类型层面就不可能发生。
+type UpdateInput struct {
+	Name        *string
+	Description *string
+	TestCommand *string
+	Status      *Status
+}
+
+// IsEmpty 判断本次更新是否没有任何字段。
+func (input UpdateInput) IsEmpty() bool {
+	return input.Name == nil && input.Description == nil &&
+		input.TestCommand == nil && input.Status == nil
+}
+
+// Update 更新项目允许修改的字段。
+//
+// 读取与写入在同一个 WriteTx 内完成（SQLite IMMEDIATE 锁）：
+// 两个并发 PATCH 修改不同字段时，后一个会读到前一个已提交的结果，
+// 不会出现「用旧值覆盖新值」的丢失更新。
+//
+// 空补丁不写库，也不推进 updated_at —— 避免无意义的时间戳抖动。
+func (service *Service) Update(
+	ctx context.Context, projectID string, input UpdateInput,
+) (*Project, error) {
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin project update: %w", err)
+	}
+	defer tx.Rollback()
+
+	projectRecord, err := service.store.FindByIDTx(ctx, tx, projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	if input.IsEmpty() {
+		return projectRecord, nil
+	}
+
+	if input.Name != nil {
+		name, nameErr := normalizeName(*input.Name)
+		if nameErr != nil {
+			return nil, nameErr
+		}
+		projectRecord.Name = name
+	}
+	if input.Description != nil {
+		projectRecord.Description = strings.TrimSpace(*input.Description)
+	}
+	if input.TestCommand != nil {
+		projectRecord.TestCommand = strings.TrimSpace(*input.TestCommand)
+	}
+	if input.Status != nil {
+		if !input.Status.IsValid() {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidProjectStatus, *input.Status)
+		}
+		projectRecord.Status = *input.Status
+	}
+
+	projectRecord.UpdatedAt = service.now().UTC()
+
+	if err := service.store.Update(ctx, tx, *projectRecord); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit project update: %w", err)
+	}
+
+	return projectRecord, nil
+}
+
+// Delete 归档项目（项目生命周期里的「删除」）。
+//
+// 不做物理删除：tasks.project_id 是 ON DELETE RESTRICT，设计也明确用
+// status=archived 代替物理删除，保证历史任务仍能引用该项目。
+// 关联的 tasks / executions / logs / artifacts 全部保留不动。
+//
+// 幂等：重复调用不报错，已是 archived 时不再刷新 updated_at。
+func (service *Service) Delete(ctx context.Context, projectID string) error {
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return fmt.Errorf("begin project archive: %w", err)
+	}
+	defer tx.Rollback()
+
+	projectRecord, err := service.store.FindByIDTx(ctx, tx, projectID)
+	if err != nil {
+		return err
+	}
+	if projectRecord.Status == StatusArchived {
+		return nil
+	}
+
+	if err := service.store.Archive(ctx, tx, projectID, service.now().UTC()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit project archive: %w", err)
+	}
+	return nil
+}
+
 // RootPathKey 从 AuthorizeLexical 返回的规范化路径派生唯一键。
 //
 // 规则（docs/database-design.md 2.1）：小写 + 正斜杠 + 去尾斜杠。

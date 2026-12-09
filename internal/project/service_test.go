@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
 )
 
@@ -298,5 +299,470 @@ func TestNewServiceRequiresDependencies(t *testing.T) {
 	}
 	if _, err := NewService(db, nil); err == nil {
 		t.Error("expected error when path checker is nil")
+	}
+}
+
+func pointerTo(value string) *string { return &value }
+
+func insertTaskForProject(t *testing.T, db *sql.DB, taskID, projectID string) {
+	t.Helper()
+	stamp := domain.FormatTime(time.Now().UTC())
+	_, err := db.Exec(`
+		INSERT INTO tasks (id, project_id, title, description, created_at, updated_at)
+		VALUES (?, ?, 't', 'd', ?, ?)`, taskID, projectID, stamp, stamp)
+	if err != nil {
+		t.Fatalf("insert task %s: %v", taskID, err)
+	}
+}
+
+func TestGetProject(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "demo"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	got, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("get project: %v", err)
+	}
+	if got.ID != created.ID || got.RootPath != created.RootPath || got.Name != "demo" {
+		t.Errorf("unexpected project: %+v", got)
+	}
+
+	if _, err := service.Get(context.Background(), "missing-project"); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("get missing project = %v, want ErrProjectNotFound", err)
+	}
+}
+
+func TestGetSurfacesDatabaseError(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, db := openTestService(t, allowedRoot)
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+
+	_, err := service.Get(context.Background(), "any-project")
+	if err == nil {
+		t.Fatal("expected error when database is closed")
+	}
+	if errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("database error must not be reported as not found: %v", err)
+	}
+}
+
+func TestUpdateNameAndTimestamps(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+	createdAt := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return createdAt }
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:        "original",
+		Description: "old description",
+		RootPath:    filepath.Join(allowedRoot, "project"),
+		TestCommand: "go build ./...",
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	updatedAt := createdAt.Add(time.Minute)
+	service.now = func() time.Time { return updatedAt }
+
+	updated, err := service.Update(context.Background(), created.ID, UpdateInput{
+		Name: pointerTo("  renamed  "),
+	})
+	if err != nil {
+		t.Fatalf("update project: %v", err)
+	}
+	if updated.Name != "renamed" {
+		t.Errorf("name = %q, want %q", updated.Name, "renamed")
+	}
+	if updated.Description != "old description" {
+		t.Errorf("description must stay unchanged, got %q", updated.Description)
+	}
+	if updated.TestCommand != "go build ./..." {
+		t.Errorf("test_command must stay unchanged, got %q", updated.TestCommand)
+	}
+	if updated.RootPath != created.RootPath || updated.RootPathKey != created.RootPathKey {
+		t.Errorf("root path must be immutable, got %q / %q",
+			updated.RootPath, updated.RootPathKey)
+	}
+	if updated.DefaultBranch != created.DefaultBranch {
+		t.Errorf("default_branch must stay unchanged, got %q", updated.DefaultBranch)
+	}
+	if !updated.CreatedAt.Equal(createdAt) {
+		t.Errorf("created_at changed: %v", updated.CreatedAt)
+	}
+	if !updated.UpdatedAt.Equal(updatedAt) {
+		t.Errorf("updated_at = %v, want %v", updated.UpdatedAt, updatedAt)
+	}
+
+	persisted, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if persisted.Name != "renamed" || !persisted.UpdatedAt.Equal(updatedAt) {
+		t.Errorf("persisted project mismatch: %+v", persisted)
+	}
+}
+
+func TestUpdateDescriptionAndTestCommand(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	updated, err := service.Update(context.Background(), created.ID, UpdateInput{
+		Description: pointerTo("  新描述  "),
+		TestCommand: pointerTo("  go test ./...  "),
+	})
+	if err != nil {
+		t.Fatalf("update project: %v", err)
+	}
+	if updated.Description != "新描述" {
+		t.Errorf("description = %q, want %q", updated.Description, "新描述")
+	}
+	if updated.TestCommand != "go test ./..." {
+		t.Errorf("test_command = %q, want %q", updated.TestCommand, "go test ./...")
+	}
+
+	// 允许把描述清空
+	cleared, err := service.Update(context.Background(), created.ID, UpdateInput{
+		Description: pointerTo(""),
+	})
+	if err != nil {
+		t.Fatalf("clear description: %v", err)
+	}
+	if cleared.Description != "" {
+		t.Errorf("description = %q, want empty", cleared.Description)
+	}
+}
+
+func TestUpdateStatus(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	paused := StatusPaused
+	updated, err := service.Update(context.Background(), created.ID, UpdateInput{Status: &paused})
+	if err != nil {
+		t.Fatalf("update status: %v", err)
+	}
+	if updated.Status != StatusPaused {
+		t.Errorf("status = %q, want %q", updated.Status, StatusPaused)
+	}
+
+	invalidStatus := Status("deleted")
+	if _, err := service.Update(context.Background(), created.ID, UpdateInput{
+		Status: &invalidStatus,
+	}); !errors.Is(err, ErrInvalidProjectStatus) {
+		t.Fatalf("invalid status = %v, want ErrInvalidProjectStatus", err)
+	}
+
+	reloaded, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Status != StatusPaused {
+		t.Errorf("status after rejected update = %q, want %q", reloaded.Status, StatusPaused)
+	}
+}
+
+func TestUpdateRejectsInvalidName(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "original",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	cases := map[string]string{
+		"empty":      "",
+		"whitespace": "   ",
+		"too long":   strings.Repeat("a", maxProjectNameRunes+1),
+		"newline":    "bad\nname",
+	}
+	for name, rawName := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := service.Update(context.Background(), created.ID, UpdateInput{
+				Name: pointerTo(rawName),
+			})
+			if !errors.Is(err, ErrInvalidProjectName) {
+				t.Fatalf("update name=%q = %v, want ErrInvalidProjectName", rawName, err)
+			}
+		})
+	}
+
+	// 校验失败必须回滚：名称与 updated_at 都不能变
+	// 注意：Create 返回的是内存里的时间（纳秒），入库后按毫秒存储，比较前要截断。
+	reloaded, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Name != "original" ||
+		!reloaded.UpdatedAt.Equal(created.UpdatedAt.Truncate(time.Millisecond)) {
+		t.Errorf("rejected update modified data: %+v", reloaded)
+	}
+}
+
+func TestUpdateProjectNotFound(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	if _, err := service.Update(context.Background(), "missing-project", UpdateInput{
+		Name: pointerTo("renamed"),
+	}); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("update missing project = %v, want ErrProjectNotFound", err)
+	}
+}
+
+func TestUpdateEmptyPatchIsNoop(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	unchanged, err := service.Update(context.Background(), created.ID, UpdateInput{})
+	if err != nil {
+		t.Fatalf("empty update: %v", err)
+	}
+	if unchanged.Name != created.Name ||
+		!unchanged.UpdatedAt.Equal(created.UpdatedAt.Truncate(time.Millisecond)) {
+		t.Errorf("empty patch should not modify project: %+v", unchanged)
+	}
+}
+
+// 两个并发 PATCH 改不同字段：读取与写入在同一个 IMMEDIATE 事务内，
+// 后开始的事务能读到先提交的结果，因此两处改动都必须保留。
+func TestUpdateConcurrentDifferentFields(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:        "original",
+		Description: "original description",
+		RootPath:    filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var waitGroup sync.WaitGroup
+	updateErrors := make([]error, 2)
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		_, updateErrors[0] = service.Update(ctx, created.ID, UpdateInput{
+			Name: pointerTo("renamed"),
+		})
+	}()
+	go func() {
+		defer waitGroup.Done()
+		_, updateErrors[1] = service.Update(ctx, created.ID, UpdateInput{
+			Description: pointerTo("updated description"),
+		})
+	}()
+	waitGroup.Wait()
+
+	for index, err := range updateErrors {
+		if err != nil {
+			t.Fatalf("concurrent update %d failed: %v", index, err)
+		}
+	}
+
+	reloaded, err := service.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Name != "renamed" {
+		t.Errorf("name = %q, want renamed", reloaded.Name)
+	}
+	if reloaded.Description != "updated description" {
+		t.Errorf("description = %q, want updated description（并发更新被覆盖）",
+			reloaded.Description)
+	}
+}
+
+func TestDeleteArchivesAndKeepsTasks(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, db := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	insertTaskForProject(t, db, "task-1", created.ID)
+
+	if err := service.Delete(context.Background(), created.ID); err != nil {
+		t.Fatalf("delete project: %v", err)
+	}
+
+	reloaded, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Status != StatusArchived {
+		t.Errorf("status = %q, want %q", reloaded.Status, StatusArchived)
+	}
+	if reloaded.RootPath != created.RootPath {
+		t.Errorf("archive must not change root_path: %q", reloaded.RootPath)
+	}
+
+	var taskCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE project_id = ?`, created.ID).
+		Scan(&taskCount); err != nil {
+		t.Fatalf("count tasks: %v", err)
+	}
+	if taskCount != 1 {
+		t.Errorf("tasks of archived project = %d, want 1（关联任务不得被删除）", taskCount)
+	}
+}
+
+func TestDeleteNotFound(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	if err := service.Delete(context.Background(), "missing-project"); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("delete missing project = %v, want ErrProjectNotFound", err)
+	}
+}
+
+func TestDeleteIsIdempotent(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	firstArchiveAt := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return firstArchiveAt }
+	if err := service.Delete(context.Background(), created.ID); err != nil {
+		t.Fatalf("first delete: %v", err)
+	}
+
+	secondArchiveAt := firstArchiveAt.Add(time.Minute)
+	service.now = func() time.Time { return secondArchiveAt }
+	if err := service.Delete(context.Background(), created.ID); err != nil {
+		t.Fatalf("second delete: %v", err)
+	}
+
+	reloaded, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Status != StatusArchived {
+		t.Errorf("status = %q, want %q", reloaded.Status, StatusArchived)
+	}
+	if !reloaded.UpdatedAt.Equal(firstArchiveAt) {
+		t.Errorf("repeated archive must not refresh updated_at: got %v, want %v",
+			reloaded.UpdatedAt, firstArchiveAt)
+	}
+}
+
+func TestDeleteConcurrent(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const goroutines = 4
+	var waitGroup sync.WaitGroup
+	deleteErrors := make([]error, goroutines)
+	for index := 0; index < goroutines; index++ {
+		waitGroup.Add(1)
+		go func(slot int) {
+			defer waitGroup.Done()
+			deleteErrors[slot] = service.Delete(ctx, created.ID)
+		}(index)
+	}
+	waitGroup.Wait()
+
+	for index, err := range deleteErrors {
+		if err != nil {
+			t.Fatalf("concurrent delete %d failed: %v", index, err)
+		}
+	}
+
+	reloaded, err := service.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Status != StatusArchived {
+		t.Errorf("status = %q, want %q", reloaded.Status, StatusArchived)
+	}
+}
+
+// 数据完整性兜底：即使直接执行 SQL，存在任务时物理删除也必须被外键拒绝。
+// 这条用例保护的是「本阶段没有为了测试方便而削弱 FK」。
+func TestPhysicalDeleteRejectedByForeignKey(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, db := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	insertTaskForProject(t, db, "task-1", created.ID)
+
+	if _, err := db.Exec(`DELETE FROM projects WHERE id = ?`, created.ID); err == nil {
+		t.Fatal("physical delete must be rejected by tasks.project_id ON DELETE RESTRICT")
+	}
+
+	if _, err := service.Get(context.Background(), created.ID); err != nil {
+		t.Fatalf("project must survive rejected delete: %v", err)
 	}
 }

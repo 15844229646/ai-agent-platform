@@ -70,9 +70,29 @@ func scanProject(scanner interface {
 	return projectRecord, nil
 }
 
+// queryRower 抽象「能执行单行查询」的对象，让同一段查询逻辑
+// 既能用 *sql.DB（普通读取），也能用 *sql.Tx（事务内读取）。
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // FindByID 按主键读取项目。不存在时返回 ErrProjectNotFound。
 func (store *Store) FindByID(ctx context.Context, projectID string) (*Project, error) {
-	row := store.db.QueryRowContext(ctx, `
+	return store.findByID(ctx, store.db, projectID)
+}
+
+// FindByIDTx 在事务内按主键读取项目。
+//
+// Update / Delete 必须用这个版本：它们需要「读到的行」与「随后写入的行」
+// 处于同一个 IMMEDIATE 事务里，否则并发补丁会互相覆盖。
+func (store *Store) FindByIDTx(ctx context.Context, tx *sql.Tx, projectID string) (*Project, error) {
+	return store.findByID(ctx, tx, projectID)
+}
+
+func (store *Store) findByID(
+	ctx context.Context, queryer queryRower, projectID string,
+) (*Project, error) {
+	row := queryer.QueryRowContext(ctx, `
 		SELECT `+projectColumns+`
 		  FROM projects
 		 WHERE id = ?`, projectID)
@@ -130,6 +150,58 @@ func (store *Store) Insert(ctx context.Context, tx *sql.Tx, projectRecord Projec
 			return fmt.Errorf("%w: root path already registered", ErrProjectAlreadyExists)
 		}
 		return fmt.Errorf("insert project %s: %w", projectRecord.ID, err)
+	}
+	return nil
+}
+
+// Update 在事务内更新允许修改的字段。
+//
+// 只写 name / description / test_command / status / updated_at。
+// root_path 与 root_path_key 不出现在 SET 子句里 —— 路径在 V0.1 不可修改
+// （docs/api-design.md 2.3），这是「Update 无法绕过 PathChecker」的结构性保证，
+// 而不是靠上层记得不去传。
+//
+// is_worktree / git_root / verified_at / policy_version 由 Worker 验证后回填，
+// default_branch 在创建后不再修改，这里都不碰。
+func (store *Store) Update(ctx context.Context, tx *sql.Tx, projectRecord Project) error {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE projects
+		   SET name = ?, description = ?, test_command = ?, status = ?, updated_at = ?
+		 WHERE id = ?`,
+		projectRecord.Name, projectRecord.Description, projectRecord.TestCommand,
+		string(projectRecord.Status), domain.FormatTime(projectRecord.UpdatedAt),
+		projectRecord.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("update project %s: %w", projectRecord.ID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update project rows %s: %w", projectRecord.ID, err)
+	}
+	if affected == 0 {
+		return NewNotFoundError(projectRecord.ID)
+	}
+	return nil
+}
+
+// Archive 在事务内把项目标记为 archived（项目生命周期里的「删除」）。
+//
+// 不做物理删除：tasks.project_id 是 ON DELETE RESTRICT，且设计明确规定
+// status=archived 代替物理删除，历史任务的 project_id 必须永远有效
+// （docs/database-design.md 2.1）。
+//
+// 条件 status <> 'archived' 让重复归档成为幂等操作：已是 archived 时
+// 不影响任何行，也不刷新 updated_at。项目是否存在由调用方先确认。
+func (store *Store) Archive(ctx context.Context, tx *sql.Tx, projectID string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE projects
+		   SET status = 'archived', updated_at = ?
+		 WHERE id = ? AND status <> 'archived'`,
+		domain.FormatTime(now), projectID,
+	)
+	if err != nil {
+		return fmt.Errorf("archive project %s: %w", projectID, err)
 	}
 	return nil
 }

@@ -113,6 +113,11 @@ func (service *Service) Claim(ctx context.Context, agentID string, supportedMode
 	// 原因：两个 Worker 可能都读到 attempt_count=0，各自算出的 attemptNo 都是 1；
 	// 若前一个领完又释放、后一个再领，就会用同一个 attempt_no 插入两次，
 	// 撞上 ux_task_executions_attempt 唯一索引。
+	//
+	// project 状态的 EXISTS 是「领取授权」的最终判定：
+	// findClaimCandidate 是事务外读取，候选选出后项目可能被归档（TOCTOU）。
+	// 这里与状态占位在同一条 UPDATE 里检查，归档事务一旦提交，
+	// 本事务必然看到 archived 并返回 0 行——不会出现「先读 active 再领取」的窗口。
 	var incrementedAttempt int
 	var assignedStatus string
 	err = tx.QueryRowContext(ctx, `
@@ -126,6 +131,12 @@ func (service *Service) Claim(ctx context.Context, agentID string, supportedMode
 		 WHERE id = ?
 		   AND status = 'pending'
 		   AND cancel_requested = 0
+		   AND EXISTS (
+		       SELECT 1
+		         FROM projects
+		        WHERE projects.id = tasks.project_id
+		          AND projects.status = 'active'
+		   )
 		RETURNING attempt_count, status`,
 		agentID, executionID,
 		domain.FormatTime(now), domain.FormatTime(now), candidate.TaskID,
@@ -221,16 +232,23 @@ type claimCandidate struct {
 
 // findClaimCandidate 按优先级与模型能力选出可领取的任务。
 //
-// 关键设计：先按模型能力过滤，而不是「先领再回滚」。
+// 关键设计：先按模型能力与项目状态过滤，而不是「先领再回滚」。
 // 后者会导致「回滚后又改同一行」的矛盾（见 docs/architecture.md 5.1）。
+//
+// 项目状态在这里过滤是为了「选对候选」；真正的授权判定在 Claim 的事务内
+// 用同一条 EXISTS 再查一次。两层缺一不可：
+//   - 只查这里：候选人选出来后、事务开始前项目可能被归档（TOCTOU）
+//   - 只查事务内：会让已归档项目的高优先级任务反复被选中、每次领取失败
 func (service *Service) findClaimCandidate(ctx context.Context, supportedModels []string) (*claimCandidate, error) {
 	unrestricted := len(supportedModels) == 0
 
 	query := `
-		SELECT id, model, attempt_count, max_attempts
-		  FROM tasks
-		 WHERE status = 'pending'
-		   AND cancel_requested = 0`
+		SELECT t.id, t.model, t.attempt_count, t.max_attempts
+		  FROM tasks AS t
+		  JOIN projects AS p ON p.id = t.project_id
+		 WHERE t.status = 'pending'
+		   AND t.cancel_requested = 0
+		   AND p.status = 'active'`
 	args := make([]any, 0, len(supportedModels)+1)
 
 	if !unrestricted {
@@ -240,11 +258,11 @@ func (service *Service) findClaimCandidate(ctx context.Context, supportedModels 
 			placeholders = append(placeholders, "?")
 			args = append(args, model)
 		}
-		query += fmt.Sprintf(` AND (model = '' OR model IN (%s))`,
+		query += fmt.Sprintf(` AND (t.model = '' OR t.model IN (%s))`,
 			joinStrings(placeholders, ", "))
 	}
 
-	query += ` ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1`
+	query += ` ORDER BY t.priority DESC, t.created_at ASC, t.id ASC LIMIT 1`
 
 	row := service.db.QueryRowContext(ctx, query, args...)
 
