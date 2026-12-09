@@ -22,6 +22,7 @@ import (
 	"github.com/acmpjob/ai-agent-platform/internal/httpapi"
 	"github.com/acmpjob/ai-agent-platform/internal/project"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
+	"github.com/acmpjob/ai-agent-platform/internal/worker"
 )
 
 // apiEnv 是一套完整的 HTTP 测试环境：真实 SQLite + 真实迁移 + 真实路由。
@@ -62,12 +63,13 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	bus := event.NewBus(32)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	executionService := execution.NewService(db, execution.Config{LeaseSeconds: 300}, nil)
+	workerService := worker.NewService(db)
 	handler := httpapi.New(db, bus, logger, httpapi.ServerInfo{
 		Version:      "test",
 		StartTime:    time.Now(),
 		AllowedRoots: []string{allowedRoot},
 		EventBus:     bus,
-	}, pathChecker, hostGuard, projectService, executionService)
+	}, pathChecker, hostGuard, projectService, executionService, workerService)
 
 	return &apiEnv{
 		handler:     handler,

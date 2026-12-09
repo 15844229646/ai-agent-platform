@@ -24,6 +24,7 @@ import (
 	"github.com/acmpjob/ai-agent-platform/internal/httpapi"
 	"github.com/acmpjob/ai-agent-platform/internal/project"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
+	"github.com/acmpjob/ai-agent-platform/internal/worker"
 )
 
 // version 由构建时 -ldflags 覆盖，未覆盖时显示 dev。
@@ -121,6 +122,9 @@ func run() error {
 		LeaseSeconds: appConfig.LeaseSeconds,
 	}, busPublisher{bus: bus})
 
+	// Worker 身份复用 agents 表；服务负责配对、认证与生命周期。
+	workerService := worker.NewService(db)
+
 	handler := httpapi.New(db, bus, logger, httpapi.ServerInfo{
 		Version:      version,
 		StartTime:    startTime,
@@ -129,7 +133,7 @@ func run() error {
 		MigrationVer: migrationResult.Version,
 		AllowedRoots: appConfig.AllowedRoots,
 		EventBus:     bus,
-	}, pathChecker, hostGuard, projectService, taskService)
+	}, pathChecker, hostGuard, projectService, taskService, workerService)
 
 	httpServer := &http.Server{
 		Addr:              appConfig.ListenAddr,

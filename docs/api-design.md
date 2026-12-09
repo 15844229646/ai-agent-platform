@@ -17,13 +17,15 @@ Base URL：`http://127.0.0.1:8765/api/v1`
 
 | 前缀 | 鉴权 | 使用者 |
 |---|---|---|
-| `/api/v1/worker/enroll` | 配对凭据（`enr_`） | 新 Worker |
-| `/api/v1/worker/*`（其余） | `Authorization: Bearer <agent_token>` | 已配对 Worker |
+| `/api/v1/workers/pairing`、`/api/v1/workers/pair` | 配对凭证（`pair_` 前缀，一次性） | 管理员 / 新 Worker |
+| `/api/v1/worker/heartbeat` | `Authorization: Bearer <worker_token>` | 已配对 Worker |
+| `/api/v1/workers*`（其余管理接口） | 无 Token（本机回环 + Host/Origin） | 控制台 |
+| `/api/v1/worker/enroll` 等目标路径 | 计划中，尚未注册 | — |
 | `/api/v1/*`（控制台） | 无 Token，强制 Host + Origin 校验 | 控制台 |
 | `/api/v1/mcp/*` | `Authorization: Bearer <mcp_token>` + scope | 远程 MCP（V0.1 未启用） |
 | `/mcp`（stdio） | 无（进程内管道） | 本机 MCP 客户端（第五阶段） |
 
-**Worker 端点从不信任请求体里的 `agent_id`**：身份一律从 Token 解析并注入 context。请求体里出现 `agent_id` 时忽略（不报错，避免旧客户端失败），但绝不采用其值。
+**Worker 端点从不信任请求体里的 `agent_id` / `worker_id`**：身份一律从 Token 解析并注入 context。阶段 2-A2-6 的 heartbeat 采用严格 JSON，请求体出现 `worker_id` 会直接 400，不会被忽略或采用。
 
 ### 1.2 时间格式
 
@@ -101,6 +103,12 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 409 | `approval_expired` | 审批已过期 |
 | 409 | `approval_conflict` | `external_request_id` 对应了不同请求内容 |
 | 409 | `approval_execution_ended` | 执行轮次已失效，不能发起或决策审批 |
+| 404 | `worker_not_found` | Worker 不存在 |
+| 409 | `worker_name_taken` | Worker 名称已存在 |
+| 409 | `worker_revoked` | Worker 已撤销（终态），不能启用/禁用/轮换 |
+| 400 | `invalid_pairing_code` | 配对码不存在或错误 |
+| 410 | `pairing_expired` | 配对码已过期 |
+| 409 | `pairing_consumed` | 配对码已被使用 |
 | 409 | `project_already_exists` | **项目接口**：`root_path_key` 重复 |
 | 409 | `project_status_conflict` | **项目接口**：归档是终态；PATCH 试图设置 `archived` |
 | 503 | `service_unavailable` | **项目接口**：未配置 `allowed_roots`，项目服务不可用 |
@@ -1541,66 +1549,117 @@ GET /api/v1/worker/policy
 
 Worker 实际生效的根目录 = **本地配置 ∩ Hub 策略**（取更窄者）。
 
-## 5. Agent 管理（控制台）
+## 5. Worker 身份与配对（阶段 2-A2-6 已实现）
+
+Worker 身份复用 `agents` 表（Claim 与 execution 已经以 `agent_id` 作为执行者身份），避免出现第二套 Worker 主键。`agents` 新增 `platform` / `hostname` / `token_version` 三列；一次性配对凭证独立存于 `worker_pairing_tokens`。
 
 ```http
-GET  /api/v1/agents
-GET  /api/v1/agents/{id}
-POST /api/v1/agents/{id}/disable
-POST /api/v1/agents/{id}/enable
-POST /api/v1/agents/{id}/token/rotate
-DELETE /api/v1/agents/{id}
-GET  /api/v1/enrollments
-POST /api/v1/enrollments
-DELETE /api/v1/enrollments/{id}
+POST /api/v1/workers/pairing                创建一次性配对凭证（本地管理面）
+POST /api/v1/workers/pair                   用配对凭证换取 Worker Token
+GET  /api/v1/workers?limit=&offset=         列表
+GET  /api/v1/workers/{workerID}             详情
+POST /api/v1/workers/{workerID}/disable     禁用
+POST /api/v1/workers/{workerID}/enable      启用
+POST /api/v1/workers/{workerID}/revoke      撤销（终态）
+POST /api/v1/workers/{workerID}/rotate-token 轮换 Token
+POST /api/v1/worker/heartbeat               心跳（Bearer）
 ```
 
-### 5.1 enable 不恢复旧 Token
+> 旧 `/api/v1/agents*`、`/api/v1/enrollments*` 目标路径尚未注册（501）；本版本以本节为准。
 
-| 操作 | 前置 | 效果 |
-|---|---|---|
-| `disable` | 任意 | `status=disabled`，`token_hash=''`, `token_revoked_at=now` → 该 Token 立刻 401 |
-| `enable` | `status=disabled` | `status=offline`，**`token_hash` 保持空**，`token_valid=false` |
-| `token/rotate` | 任意（含 disabled） | 签发新 Token（明文一次），旧 Token 失效 |
+### 5.1 配对流程
 
-Agent 详情与列表都返回：
+创建配对凭证：
+
+```json
+{ "name": "desktop-worker-01", "platform": "windows", "hostname": "DESKTOP-01" }
+```
+
+响应（配对码明文仅返回一次）：
 
 ```json
 {
-  "id": "01937...",
-  "name": "worker-desktop-01",
-  "status": "offline",
-  "token_valid": false,
-  "requires_token_rotation": true,
-  "token_issued_at": null,
-  "token_revoked_at": "2026-12-08T03:00:00.000Z",
-  "token_age_seconds": null,
-  "last_seen": "2026-12-08T02:59:00.000Z",
-  "current_task_id": null,
-  "current_execution_id": null,
-  "capabilities": { "opencode_version": "2.2.5", "models": [] }
+  "pairing_id": "0193...",
+  "pairing_code": "pair_...",
+  "expires_at": "2026-12-09T04:05:00.000Z"
 }
 ```
 
-- `token_valid`：`token_hash != ''`。
-- `requires_token_rotation`：`token_valid == false`（停用后、或从未签发）。控制台据此显示「需轮换 Token」按钮而不是「启用」就完事。
+- 配对码由 `crypto/rand` 生成（32 字节熵），有效期 **5 分钟**，数据库只存 SHA-256。
+- 名称必须唯一（复用 `agents.name` 唯一索引）；重名 → `409 worker_name_taken`。
+- 明文配对码不写日志、不写审计、不落库。
 
-**为什么 enable 不恢复旧 Token**：旧 Token 可能已经泄露到日志、剪贴板或另一台机器。恢复它等于让一次泄露永久有效。启用后必须显式轮换，人有机会重新分发。
-
-### 5.2 配对凭据
-
-```json
-POST /api/v1/enrollments
-{ "label": "worker-desktop-01", "ttl_hours": 24, "max_uses": 1 }
-```
-
-响应（明文仅一次）：
+提交配对码：
 
 ```json
-{ "id": "01937...", "enrollment_token": "enr_...", "expires_at": "...", "max_uses": 1 }
+{ "pairing_code": "pair_..." }
 ```
 
-列表永不返回明文。
+成功返回 `201`：
+
+```json
+{
+  "worker": {
+    "id": "0193...",
+    "name": "desktop-worker-01",
+    "platform": "windows",
+    "hostname": "DESKTOP-01",
+    "status": "active",
+    "token_version": 1,
+    "last_seen_at": null,
+    "revoked_at": null,
+    "created_at": "2026-12-09T04:00:00.000Z",
+    "updated_at": "2026-12-09T04:00:00.000Z"
+  },
+  "token": "agent_...（仅此一次）"
+}
+```
+
+配对码消费为单条条件 UPDATE（`consumed_at IS NULL AND expires_at > now`），消费、创建 Worker、写 `worker.paired` 审计在同一 `WriteTx` 内；并发使用同一配对码只有一个成功，其余 `409 pairing_consumed`。过期 `410 pairing_expired`，不存在/错误 `400 invalid_pairing_code`。
+
+### 5.2 Token 安全
+
+- `security.GenerateToken("agent_")`：32 字节随机熵（256 bit），base64url。
+- 数据库只存 SHA-256；认证时按哈希查行后再做常量时间比较。
+- Token 明文只在 `pair` 与 `rotate-token` 响应中出现一次；列表/详情/审计/日志永不返回。
+- 轮换后 `token_version+1`，旧 Token 立即 401。
+
+### 5.3 生命周期
+
+| 操作 | 前置 | 效果 |
+|---|---|---|
+| disable | 未撤销 | `agents.status='disabled'`；Token 哈希保留，但认证立即 401 |
+| enable | 未撤销 | `status='offline'`（下一次心跳转 online）；原 Token 恢复可用 |
+| revoke | 未撤销 | `status='disabled'`、`token_hash=''`、写 `token_revoked_at`；终态 |
+| rotate-token | 未撤销 | 新 Token（明文一次），旧 Token 立即失效 |
+
+- `revoked` 是终态：`enable` / `disable` / `rotate-token` 一律 `409 worker_revoked`。
+- 所有状态变更都是条件 UPDATE；并发操作由 `BEGIN IMMEDIATE` 串行化。
+- 每次管理操作与对应审计（`worker.disabled` / `worker.enabled` / `worker.revoked` / `worker.token_rotated`）同事务，审计失败则状态回滚。
+
+### 5.4 心跳
+
+```http
+POST /api/v1/worker/heartbeat
+Authorization: Bearer agent_...
+{ "version": "0.1.0", "runtime": "opencode", "runtime_version": "2.2.5" }
+```
+
+响应：
+
+```json
+{ "status": "ok", "server_time": "2026-12-09T04:00:10.000Z", "worker_id": "0193..." }
+```
+
+- Worker 身份只来自 Bearer 认证结果；请求体中的 `worker_id` 会被严格 JSON 拒绝（400）。
+- 更新 `last_seen`、`status='online'` 与 `capabilities_json`；不修改安全状态，不写审计。
+- disabled / revoked / 错误 Token 一律 401，文案不区分内部原因。
+
+### 5.5 信任边界
+
+- 管理接口没有用户身份认证，依赖「只监听回环 + Host/Origin」的本地边界；不能称为多用户管理员权限。
+- 配对码与 Worker Token 不属于身份认证体系之外的可信声明：Worker 身份只由 Hub 的 Token 校验结果确定。
+- 任何情况下不得把 Token、配对码或它们的哈希写入日志、审计或普通查询响应。
 
 ## 6. Dashboard 与系统
 

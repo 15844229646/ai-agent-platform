@@ -20,6 +20,7 @@ import (
 	"github.com/acmpjob/ai-agent-platform/internal/execution"
 	"github.com/acmpjob/ai-agent-platform/internal/project"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
+	"github.com/acmpjob/ai-agent-platform/internal/worker"
 )
 
 // ServerInfo 描述 /system/info 与 /healthz 返回的运行信息。
@@ -45,10 +46,13 @@ type Server struct {
 	projects *project.Service
 	// tasks 为 nil 表示任务服务未装配，任务接口返回 503。
 	tasks *execution.Service
+	// workers 为 nil 表示 Worker 服务未装配，Worker 接口返回 503。
+	workers *worker.Service
 }
 
 // New 创建 HTTP handler。pathChecker 为 nil 表示尚未配置授权目录（第一阶段允许）。
-// projectService / taskService 为 nil 时对应接口不可用（返回 503），不会静默放行。
+// projectService / taskService / workerService 为 nil 时对应接口不可用（返回 503），
+// 不会静默放行。
 func New(
 	db *sql.DB,
 	bus *event.Bus,
@@ -58,6 +62,7 @@ func New(
 	hostGuard *security.HostGuard,
 	projectService *project.Service,
 	taskService *execution.Service,
+	workerService *worker.Service,
 ) http.Handler {
 	server := &Server{
 		db:          db,
@@ -68,6 +73,7 @@ func New(
 		hostGuard:   hostGuard,
 		projects:    projectService,
 		tasks:       taskService,
+		workers:     workerService,
 	}
 
 	router := chi.NewRouter()
@@ -87,6 +93,7 @@ func New(
 
 		// 项目管理已实现（第二阶段）；其余路由仍是 501 占位。
 		server.registerProjectRoutes(router)
+		server.registerWorkerRoutes(router)
 		router.Route("/tasks", func(router chi.Router) {
 			router.HandleFunc("/*", notImplemented("task management"))
 		})
@@ -94,6 +101,7 @@ func New(
 			router.HandleFunc("/*", notImplemented("agent management"))
 		})
 		router.Route("/worker", func(router chi.Router) {
+			router.With(server.workerAuth).Post("/heartbeat", server.handleWorkerHeartbeat)
 			router.HandleFunc("/*", notImplemented("worker endpoints"))
 		})
 		router.Route("/dashboard", func(router chi.Router) {
