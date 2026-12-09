@@ -520,7 +520,7 @@ GET /api/v1/projects/{id}/git
 
 ```http
 GET   /api/v1/tasks?status=&project_id=&agent_id=&cursor=&limit=
-POST  /api/v1/tasks
+POST  /api/v1/projects/{id}/tasks                         ✅ 已实现（2-A2-3，project_id 从 URL 取）
 GET   /api/v1/tasks/{id}
 GET   /api/v1/tasks/{id}/executions                     所有执行轮次
 GET   /api/v1/tasks/{id}/executions/{executionId}       单个轮次详情
@@ -536,14 +536,21 @@ GET   /api/v1/tasks/{id}/approvals?execution_id=
 POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 ```
 
-### 3.1 创建
+> 除 `POST /api/v1/projects/{id}/tasks` 外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
+
+### 3.1 创建（已实现，阶段 2-A2-3）
+
+```http
+POST /api/v1/projects/{id}/tasks
+```
+
+`project_id` 只从 URL 取。请求体：
 
 ```json
 {
-  "project_id": "01937...",
   "title": "实现项目 CRUD API",
   "description": "## 目标\n...（Markdown）",
-  "priority": 60,
+  "priority": 0,
   "model": "commandcode/deepseek/deepseek-v4.1-flash",
   "max_attempts": 3,
   "approval_mode": "pre_authorize"
@@ -552,13 +559,41 @@ POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 
 | 字段 | 规则 |
 |---|---|
-| `title` | 1–200，去空白后非空 |
-| `description` | 1–32000 |
-| `priority` | 0–100，默认 50 |
-| `max_attempts` | 1–10，默认 3 |
-| `project_id` | 存在且 `status=active` |
-| `model` | 可空（用 Worker 默认）；非空须 `<provider>/<model>[#variant]` |
+| `title` | 必填，去空白后 1–200 字符 |
+| `description` | 必填，1–32000 字符（Markdown） |
+| `priority` | 0–100；**未提供**默认 50，显式 `0` 保留为 0 |
+| `max_attempts` | 1–10；未提供默认 3 |
+| `model` | 可空（用 Worker 默认）；非空须 `<provider>/<model>[#variant]`（当前不做格式校验） |
 | `approval_mode` | `pre_authorize`（默认）/ `interactive` |
+
+行为约束：
+
+- 项目必须存在且 `status=active`。存在性与状态检查与任务插入在**同一个 `BEGIN IMMEDIATE` 事务**内完成；归档同样走写事务，二者串行。归档先提交 → 409；创建先提交 → 任务保留，但归档后不会被领取。
+- 初始状态由领域层固定为 `pending`，`attempt_count=0`，不创建 execution、不绑定 Agent。
+- 请求体出现 `project_id`、`task_id`、`execution_id`、`agent_id`、`current_execution_id`、`claim_token`、`status`、`attempt_count` 等内部字段会因未知字段返回 `400 invalid_request`，不会被静默忽略。
+
+成功返回 `201`：
+
+```json
+{
+  "id": "0193...",
+  "project_id": "0193...",
+  "title": "实现项目 CRUD API",
+  "description": "## 目标\n...",
+  "priority": 0,
+  "status": "pending",
+  "approval_mode": "pre_authorize",
+  "model": "commandcode/deepseek/deepseek-v4.1-flash",
+  "attempt_count": 0,
+  "max_attempts": 3,
+  "created_at": "2026-12-09T04:00:00.000Z",
+  "updated_at": "2026-12-09T04:00:00.000Z"
+}
+```
+
+错误：`400 invalid_json` / `400 invalid_request`、`404 project_not_found`、`409 project_status_conflict`、`500 internal_error`。
+
+**幂等性（V0.1 结论）**：当前没有 idempotency key。重复 POST（包括客户端重试）会创建多个任务，HTTP 层不承诺重试安全。任务标题/描述完全相同的两次请求可能是两个真实任务，不能据此去重。若将来需要，应新增独立迁移与 `Idempotency-Key` 契约，而不是复用现有字段。
 
 ### 3.2 状态响应
 

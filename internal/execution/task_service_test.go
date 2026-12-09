@@ -147,8 +147,8 @@ func TestCreateTaskRejectsArchivedProject(t *testing.T) {
 		Title:       "t",
 		Description: "d",
 	})
-	if !errors.Is(err, domain.ErrInvalidTransition) {
-		t.Fatalf("expected ErrInvalidTransition for archived project, got %v", err)
+	if !errors.Is(err, execution.ErrProjectNotActive) {
+		t.Fatalf("expected ErrProjectNotActive for archived project, got %v", err)
 	}
 }
 

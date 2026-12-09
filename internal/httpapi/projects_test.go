@@ -61,14 +61,13 @@ func newAPIEnv(t *testing.T) *apiEnv {
 
 	bus := event.NewBus(32)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	executionService := execution.NewService(db, execution.Config{LeaseSeconds: 300}, nil)
 	handler := httpapi.New(db, bus, logger, httpapi.ServerInfo{
 		Version:      "test",
 		StartTime:    time.Now(),
 		AllowedRoots: []string{allowedRoot},
 		EventBus:     bus,
-	}, pathChecker, hostGuard, projectService)
-
-	executionService := execution.NewService(db, execution.Config{LeaseSeconds: 300}, nil)
+	}, pathChecker, hostGuard, projectService, executionService)
 
 	return &apiEnv{
 		handler:     handler,

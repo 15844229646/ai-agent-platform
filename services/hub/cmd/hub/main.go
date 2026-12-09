@@ -20,6 +20,7 @@ import (
 	"github.com/acmpjob/ai-agent-platform/internal/config"
 	"github.com/acmpjob/ai-agent-platform/internal/database"
 	"github.com/acmpjob/ai-agent-platform/internal/event"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
 	"github.com/acmpjob/ai-agent-platform/internal/httpapi"
 	"github.com/acmpjob/ai-agent-platform/internal/project"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
@@ -115,6 +116,11 @@ func run() error {
 		}
 	}
 
+	// 任务创建与领取共用同一个执行服务（租约、Token、状态机都在这里）。
+	taskService := execution.NewService(db, execution.Config{
+		LeaseSeconds: appConfig.LeaseSeconds,
+	}, busPublisher{bus: bus})
+
 	handler := httpapi.New(db, bus, logger, httpapi.ServerInfo{
 		Version:      version,
 		StartTime:    startTime,
@@ -123,7 +129,7 @@ func run() error {
 		MigrationVer: migrationResult.Version,
 		AllowedRoots: appConfig.AllowedRoots,
 		EventBus:     bus,
-	}, pathChecker, hostGuard, projectService)
+	}, pathChecker, hostGuard, projectService, taskService)
 
 	httpServer := &http.Server{
 		Addr:              appConfig.ListenAddr,
@@ -158,4 +164,16 @@ func run() error {
 
 	logger.Info("hub stopped")
 	return nil
+}
+
+// busPublisher 把 event.Bus 适配成 execution.Publisher 的窄接口。
+//
+// 事件类型在领域包用字符串表示，event.Bus 用 event.Type。适配放在装配层，
+// 避免 execution 反向依赖 event 包。
+type busPublisher struct {
+	bus *event.Bus
+}
+
+func (publisher busPublisher) Publish(eventType string, data any) {
+	publisher.bus.Publish(event.Type(eventType), data)
 }

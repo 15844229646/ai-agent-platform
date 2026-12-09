@@ -17,6 +17,7 @@ import (
 
 	"github.com/acmpjob/ai-agent-platform/internal/database"
 	"github.com/acmpjob/ai-agent-platform/internal/event"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
 	"github.com/acmpjob/ai-agent-platform/internal/project"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
 )
@@ -42,10 +43,12 @@ type Server struct {
 	hostGuard   *security.HostGuard
 	// projects 为 nil 表示没有配置 allowed_roots，项目接口返回 503。
 	projects *project.Service
+	// tasks 为 nil 表示任务服务未装配，任务接口返回 503。
+	tasks *execution.Service
 }
 
 // New 创建 HTTP handler。pathChecker 为 nil 表示尚未配置授权目录（第一阶段允许）。
-// projectService 为 nil 时项目接口不可用（返回 503），不会静默放行。
+// projectService / taskService 为 nil 时对应接口不可用（返回 503），不会静默放行。
 func New(
 	db *sql.DB,
 	bus *event.Bus,
@@ -54,6 +57,7 @@ func New(
 	pathChecker *security.PathChecker,
 	hostGuard *security.HostGuard,
 	projectService *project.Service,
+	taskService *execution.Service,
 ) http.Handler {
 	server := &Server{
 		db:          db,
@@ -63,6 +67,7 @@ func New(
 		pathChecker: pathChecker,
 		hostGuard:   hostGuard,
 		projects:    projectService,
+		tasks:       taskService,
 	}
 
 	router := chi.NewRouter()

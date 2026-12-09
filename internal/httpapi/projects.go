@@ -52,6 +52,8 @@ func (server *Server) registerProjectRoutes(router chi.Router) {
 		router.Get("/{projectID}", server.handleGetProject)
 		router.Patch("/{projectID}", server.handleUpdateProject)
 		router.Delete("/{projectID}", server.handleDeleteProject)
+		// 任务创建挂在项目下：project_id 只从 URL 取，请求体不能覆盖。
+		router.Post("/{projectID}/tasks", server.handleCreateTask)
 	})
 }
 
