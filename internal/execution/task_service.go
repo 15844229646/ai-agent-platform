@@ -25,6 +25,8 @@ var (
 	ErrInvalidTaskInput = errors.New("invalid task input")
 	// ErrProjectNotActive 表示项目存在，但不是 active（paused / archived）。
 	ErrProjectNotActive = errors.New("project is not accepting new tasks")
+	// ErrTaskNotFound 表示任务不存在，或不属于 URL 中指定的项目。
+	ErrTaskNotFound = errors.New("task not found")
 )
 
 // CreateTaskInput 是创建任务的输入。

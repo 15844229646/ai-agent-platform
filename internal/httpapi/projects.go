@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -27,15 +28,16 @@ const (
 	codeProjectAlreadyExists  = "project_already_exists"
 	codeProjectPathForbidden  = "project_path_forbidden"
 	codeProjectStatusConflict = "project_status_conflict"
+	codeTaskNotFound          = "task_not_found"
 	codeProjectUnavailable    = "service_unavailable"
 	codeRequestCancelled      = "request_cancelled"
 	codeInternalError         = "internal_error"
 )
 
-// 列表分页边界，与 docs/api-design.md 1.6 一致。
+// 列表分页边界，与 docs/api-design.md 1.6 一致。项目与任务列表共用。
 const (
-	defaultProjectLimit = 50
-	maxProjectLimit     = 200
+	defaultListLimit = 50
+	maxListLimit     = 200
 )
 
 // maxProjectRequestBytes 限制请求体大小，防止超大 JSON 占用内存。
@@ -52,8 +54,10 @@ func (server *Server) registerProjectRoutes(router chi.Router) {
 		router.Get("/{projectID}", server.handleGetProject)
 		router.Patch("/{projectID}", server.handleUpdateProject)
 		router.Delete("/{projectID}", server.handleDeleteProject)
-		// 任务创建挂在项目下：project_id 只从 URL 取，请求体不能覆盖。
+		// 任务创建与查询挂在项目下：project_id 只从 URL 取，请求体不能覆盖。
 		router.Post("/{projectID}/tasks", server.handleCreateTask)
+		router.Get("/{projectID}/tasks", server.handleListTasks)
+		router.Get("/{projectID}/tasks/{taskID}", server.handleGetTask)
 	})
 }
 
@@ -269,39 +273,12 @@ func (server *Server) requireProjectService(responseWriter http.ResponseWriter) 
 }
 
 // parseProjectListQuery 解析分页与状态筛选。
-//
-// 规则：
-//   - limit 缺省 50；必须是正整数；超过 200 按 200 处理（文档写「上限 200」）
-//   - offset 缺省 0；必须是 >= 0 的整数
-//   - status 缺省表示全部；其余必须是合法状态
 func parseProjectListQuery(request *http.Request) (int, int, project.Status, error) {
 	query := request.URL.Query()
 
-	limit := defaultProjectLimit
-	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
-		parsedLimit, err := strconv.Atoi(rawLimit)
-		if err != nil {
-			return 0, 0, "", fmt.Errorf("limit must be an integer")
-		}
-		if parsedLimit < 1 {
-			return 0, 0, "", fmt.Errorf("limit must be a positive integer")
-		}
-		limit = parsedLimit
-		if limit > maxProjectLimit {
-			limit = maxProjectLimit
-		}
-	}
-
-	offset := 0
-	if rawOffset := strings.TrimSpace(query.Get("offset")); rawOffset != "" {
-		parsedOffset, err := strconv.Atoi(rawOffset)
-		if err != nil {
-			return 0, 0, "", fmt.Errorf("offset must be an integer")
-		}
-		if parsedOffset < 0 {
-			return 0, 0, "", fmt.Errorf("offset must not be negative")
-		}
-		offset = parsedOffset
+	limit, offset, err := parseLimitOffset(query)
+	if err != nil {
+		return 0, 0, "", err
 	}
 
 	statusFilter := project.Status("")
@@ -314,6 +291,42 @@ func parseProjectListQuery(request *http.Request) (int, int, project.Status, err
 	}
 
 	return limit, offset, statusFilter, nil
+}
+
+// parseLimitOffset 是项目与任务列表共用的分页参数解析。
+//
+// 规则：
+//   - limit 缺省 50；必须是正整数；超过 200 按 200 处理（文档写「上限 200」）
+//   - offset 缺省 0；必须是 >= 0 的整数
+func parseLimitOffset(query url.Values) (int, int, error) {
+	limit := defaultListLimit
+	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+		parsedLimit, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			return 0, 0, fmt.Errorf("limit must be an integer")
+		}
+		if parsedLimit < 1 {
+			return 0, 0, fmt.Errorf("limit must be a positive integer")
+		}
+		limit = parsedLimit
+		if limit > maxListLimit {
+			limit = maxListLimit
+		}
+	}
+
+	offset := 0
+	if rawOffset := strings.TrimSpace(query.Get("offset")); rawOffset != "" {
+		parsedOffset, err := strconv.Atoi(rawOffset)
+		if err != nil {
+			return 0, 0, fmt.Errorf("offset must be an integer")
+		}
+		if parsedOffset < 0 {
+			return 0, 0, fmt.Errorf("offset must not be negative")
+		}
+		offset = parsedOffset
+	}
+
+	return limit, offset, nil
 }
 
 // writeProjectError 把领域错误映射成统一错误响应。

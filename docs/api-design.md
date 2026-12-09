@@ -94,6 +94,7 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 400 | `invalid_json` | **项目接口**：JSON 语法错误、空 body、多个 JSON 值（见 2.2.8） |
 | 403 | `project_path_forbidden` | **项目接口**：`root_path` 不在 `allowed_roots` 内 |
 | 404 | `project_not_found` | **项目接口**：项目不存在（含非法 ID） |
+| 404 | `task_not_found` | **任务接口**：任务不存在，或不属于 URL 中指定的项目 |
 | 409 | `project_already_exists` | **项目接口**：`root_path_key` 重复 |
 | 409 | `project_status_conflict` | **项目接口**：归档是终态；PATCH 试图设置 `archived` |
 | 503 | `service_unavailable` | **项目接口**：未配置 `allowed_roots`，项目服务不可用 |
@@ -521,6 +522,8 @@ GET /api/v1/projects/{id}/git
 ```http
 GET   /api/v1/tasks?status=&project_id=&agent_id=&cursor=&limit=
 POST  /api/v1/projects/{id}/tasks                         ✅ 已实现（2-A2-3，project_id 从 URL 取）
+GET   /api/v1/projects/{id}/tasks?status=&limit=&offset=  ✅ 已实现（2-A2-4）
+GET   /api/v1/projects/{id}/tasks/{taskID}                ✅ 已实现（2-A2-4，含 executions）
 GET   /api/v1/tasks/{id}
 GET   /api/v1/tasks/{id}/executions                     所有执行轮次
 GET   /api/v1/tasks/{id}/executions/{executionId}       单个轮次详情
@@ -536,7 +539,7 @@ GET   /api/v1/tasks/{id}/approvals?execution_id=
 POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 ```
 
-> 除 `POST /api/v1/projects/{id}/tasks` 外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
+> 除项目下的创建 / 列表 / 详情外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
 
 ### 3.1 创建（已实现，阶段 2-A2-3）
 
@@ -595,38 +598,89 @@ POST /api/v1/projects/{id}/tasks
 
 **幂等性（V0.1 结论）**：当前没有 idempotency key。重复 POST（包括客户端重试）会创建多个任务，HTTP 层不承诺重试安全。任务标题/描述完全相同的两次请求可能是两个真实任务，不能据此去重。若将来需要，应新增独立迁移与 `Idempotency-Key` 契约，而不是复用现有字段。
 
-### 3.2 状态响应
+### 3.1.1 列表（已实现，阶段 2-A2-4）
+
+```http
+GET /api/v1/projects/{projectID}/tasks?status=pending&limit=20&offset=0
+```
+
+| 参数 | 规则 |
+|---|---|
+| `status` | 可选；必须是合法任务状态，缺省返回全部 |
+| `limit` | 缺省 50；正整数；上限 200（超过按 200 处理） |
+| `offset` | 缺省 0；必须 `>= 0` |
+
+响应：
+
+```json
+{ "items": [ { ...同详情字段... } ], "total": 1, "limit": 20, "offset": 0 }
+```
+
+- 排序固定为 `created_at DESC, id DESC`（与 `ix_tasks_project` 索引一致）。
+- 项目不存在 → `404 project_not_found`；paused / archived 项目仍返回历史任务，不隐藏数据。
+- 只读：不修改任务、不推进 `updated_at`、不发布事件。
+- `items` 使用与详情相同的任务字段（但**不含** `executions` 数组），也不含任何凭据字段。
+
+### 3.2 详情（已实现，阶段 2-A2-4）
+
+```http
+GET /api/v1/projects/{projectID}/tasks/{taskID}
+```
+
+返回任务完整业务字段与执行轮次：
 
 ```json
 {
   "id": "01937...",
   "project_id": "01937...",
-  "project_name": "ai-agent-platform",
-  "agent_id": "01937...",
-  "current_execution_id": "01937...",
+  "agent_id": null,
+  "current_execution_id": null,
   "title": "实现项目 CRUD API",
+  "description": "## 目标\n...",
   "priority": 60,
   "status": "running",
   "approval_mode": "pre_authorize",
+  "model": "",
   "attempt_count": 1,
   "max_attempts": 3,
+  "result_summary": "",
+  "error_message": "",
+  "error_code": "",
+  "review_note": "",
   "cancel_requested": false,
-  "lease_expires_at": "2026-12-08T03:15:00.000Z",
+  "cancel_requested_at": null,
+  "cancel_reason": "",
   "claimed_at": "2026-12-08T03:10:00.000Z",
   "started_at": "2026-12-08T03:10:05.000Z",
   "finished_at": null,
   "created_at": "2026-12-08T03:09:00.000Z",
   "updated_at": "2026-12-08T03:10:05.000Z",
-  "step_count": 4,
-  "pending_approval_count": 0,
-  "error_message": "",
-  "error_code": ""
+  "executions": [
+    {
+      "id": "01937...",
+      "attempt_no": 1,
+      "agent_id": "01937...",
+      "status": "active",
+      "outcome": "",
+      "model": "",
+      "lease_expires_at": "2026-12-08T03:15:00.000Z",
+      "started_at": "2026-12-08T03:10:05.000Z",
+      "heartbeat_at": "2026-12-08T03:10:15.000Z",
+      "ended_at": null,
+      "end_reason": "",
+      "created_at": "2026-12-08T03:10:00.000Z",
+      "updated_at": "2026-12-08T03:10:15.000Z"
+    }
+  ]
 }
 ```
 
-- `lease_expires_at` 现在来自当前 execution（无 active execution 时为 `null`）。
-- 列表不含 `description`、`result_summary`。
-- `current_execution_id` 是展示用冗余；权威在 `/executions`。
+- 查询条件同时约束 `project_id` 与 `task_id`：任务属于其他项目时返回 `404 task_not_found`，与「任务不存在」对外不可区分，避免泄漏其他项目的任务 ID。
+- 项目不存在 → `404 project_not_found`；任务不存在 → `404 task_not_found`。
+- `executions` 按 `attempt_no` 升序；没有执行记录时为 `[]`。
+- **模型字段的语义**：任务上的 `model` 是创建时的配置模型（空串表示用 Worker 默认）；`executions[].model` 来自 `task_executions.model`，是**该轮领取时从任务配置复制到执行轮次的快照**。两者都不是 OpenCode 回报的「实际使用模型」——实际模型上报属于后续阶段，当前不伪造。
+- **不返回** `claim_token`、`claim_token_hash`、Agent Token 或任何认证信息。
+- 只读：任务与执行轮次在同一个 `ReadTx` 内读取，不产生写操作与事件。
 
 ### 3.3 取消（幂等）
 

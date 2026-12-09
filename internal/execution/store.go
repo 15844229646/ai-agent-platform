@@ -178,9 +178,30 @@ func (store *Store) FindByID(ctx context.Context, executionID string) (*Record, 
 	return &record, nil
 }
 
+// rowsQueryer 抽象「多行查询」的执行者，让同一段查询可用于 *sql.DB 与 ReadTx。
+type rowsQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 // ListByTask 返回该任务的全部轮次，按 attempt_no 升序（历史顺序）。
 func (store *Store) ListByTask(ctx context.Context, taskID string) ([]Record, error) {
-	rows, err := store.db.QueryContext(ctx, `
+	return listExecutionsByTask(ctx, store.db, taskID)
+}
+
+// ListByTaskTx 在只读事务内返回该任务的全部轮次。
+//
+// 任务详情需要「任务 + 执行记录」一致快照时使用，避免两次查询之间
+// 出现新的执行轮次导致响应自相矛盾。
+func (store *Store) ListByTaskTx(
+	ctx context.Context, tx *sql.Tx, taskID string,
+) ([]Record, error) {
+	return listExecutionsByTask(ctx, tx, taskID)
+}
+
+func listExecutionsByTask(
+	ctx context.Context, queryer rowsQueryer, taskID string,
+) ([]Record, error) {
+	rows, err := queryer.QueryContext(ctx, `
 		SELECT `+recordColumns+`
 		  FROM task_executions
 		 WHERE task_id = ?
