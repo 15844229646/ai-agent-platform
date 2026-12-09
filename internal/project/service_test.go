@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -764,5 +765,165 @@ func TestPhysicalDeleteRejectedByForeignKey(t *testing.T) {
 
 	if _, err := service.Get(context.Background(), created.ID); err != nil {
 		t.Fatalf("project must survive rejected delete: %v", err)
+	}
+}
+
+func TestUpdateRejectsArchivedProject(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "original",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	if err := service.Delete(context.Background(), created.ID); err != nil {
+		t.Fatalf("archive project: %v", err)
+	}
+
+	active := StatusActive
+	updateCases := map[string]UpdateInput{
+		"rename":      {Name: pointerTo("renamed")},
+		"restore":     {Status: &active},
+		"description": {Description: pointerTo("changed")},
+	}
+	for name, input := range updateCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := service.Update(context.Background(), created.ID, input); !errors.Is(err, ErrProjectArchived) {
+				t.Fatalf("update archived project = %v, want ErrProjectArchived", err)
+			}
+		})
+	}
+
+	reloaded, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Status != StatusArchived || reloaded.Name != "original" {
+		t.Errorf("archived project must stay untouched: %+v", reloaded)
+	}
+}
+
+func TestUpdateCannotSetArchivedStatus(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	archived := StatusArchived
+	if _, err := service.Update(context.Background(), created.ID, UpdateInput{
+		Status: &archived,
+	}); !errors.Is(err, ErrProjectStatusConflict) {
+		t.Fatalf("patch status=archived = %v, want ErrProjectStatusConflict", err)
+	}
+
+	reloaded, err := service.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("reload project: %v", err)
+	}
+	if reloaded.Status != StatusActive {
+		t.Errorf("status = %q, want active（PATCH 不能归档）", reloaded.Status)
+	}
+}
+
+func TestUpdateAllowsActivePausedCycle(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:     "demo",
+		RootPath: filepath.Join(allowedRoot, "project"),
+	})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	paused := StatusPaused
+	updated, err := service.Update(context.Background(), created.ID, UpdateInput{Status: &paused})
+	if err != nil {
+		t.Fatalf("active -> paused: %v", err)
+	}
+	if updated.Status != StatusPaused {
+		t.Fatalf("status = %q, want paused", updated.Status)
+	}
+
+	active := StatusActive
+	restored, err := service.Update(context.Background(), created.ID, UpdateInput{Status: &active})
+	if err != nil {
+		t.Fatalf("paused -> active: %v", err)
+	}
+	if restored.Status != StatusActive {
+		t.Fatalf("status = %q, want active", restored.Status)
+	}
+}
+
+// 并发「更新 vs 归档」：无论谁先提交，结果都必须符合状态规则。
+//
+//   - 更新先提交：改名成功，随后归档 → 终态 archived + 新名字
+//   - 归档先提交：更新读到 archived → ErrProjectArchived，名字保持原值
+//
+// 不允许出现「已归档但更新仍成功改字段」或「更新报错但字段被改」。
+func TestUpdateConcurrentWithArchiveKeepsStatusRules(t *testing.T) {
+	allowedRoot := filepath.Join(t.TempDir(), "allowed-root")
+	service, _ := openTestService(t, allowedRoot)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for iteration := 0; iteration < 10; iteration++ {
+		created, err := service.Create(ctx, CreateInput{
+			Name:     "original",
+			RootPath: filepath.Join(allowedRoot, fmt.Sprintf("project-%d", iteration)),
+		})
+		if err != nil {
+			t.Fatalf("iteration %d create: %v", iteration, err)
+		}
+
+		var waitGroup sync.WaitGroup
+		var updateErr, deleteErr error
+		waitGroup.Add(2)
+		go func() {
+			defer waitGroup.Done()
+			_, updateErr = service.Update(ctx, created.ID, UpdateInput{
+				Name: pointerTo("renamed"),
+			})
+		}()
+		go func() {
+			defer waitGroup.Done()
+			deleteErr = service.Delete(ctx, created.ID)
+		}()
+		waitGroup.Wait()
+
+		if deleteErr != nil {
+			t.Fatalf("iteration %d delete: %v", iteration, deleteErr)
+		}
+
+		reloaded, err := service.Get(ctx, created.ID)
+		if err != nil {
+			t.Fatalf("iteration %d reload: %v", iteration, err)
+		}
+		if reloaded.Status != StatusArchived {
+			t.Fatalf("iteration %d status = %q, want archived", iteration, reloaded.Status)
+		}
+
+		switch {
+		case updateErr == nil:
+			if reloaded.Name != "renamed" {
+				t.Fatalf("iteration %d: update succeeded but name = %q", iteration, reloaded.Name)
+			}
+		case errors.Is(updateErr, ErrProjectArchived):
+			if reloaded.Name != "original" {
+				t.Fatalf("iteration %d: update rejected but name = %q", iteration, reloaded.Name)
+			}
+		default:
+			t.Fatalf("iteration %d update error = %v", iteration, updateErr)
+		}
 	}
 }

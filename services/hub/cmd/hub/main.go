@@ -21,6 +21,7 @@ import (
 	"github.com/acmpjob/ai-agent-platform/internal/database"
 	"github.com/acmpjob/ai-agent-platform/internal/event"
 	"github.com/acmpjob/ai-agent-platform/internal/httpapi"
+	"github.com/acmpjob/ai-agent-platform/internal/project"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
 )
 
@@ -105,6 +106,15 @@ func run() error {
 	bus := event.NewBus(256)
 	startTime := time.Now()
 
+	// 项目管理依赖 PathChecker：没有白名单就不构造服务，接口返回 503 而不是放行。
+	var projectService *project.Service
+	if pathChecker != nil {
+		projectService, err = project.NewService(db, pathChecker)
+		if err != nil {
+			return fmt.Errorf("build project service: %w", err)
+		}
+	}
+
 	handler := httpapi.New(db, bus, logger, httpapi.ServerInfo{
 		Version:      version,
 		StartTime:    startTime,
@@ -113,7 +123,7 @@ func run() error {
 		MigrationVer: migrationResult.Version,
 		AllowedRoots: appConfig.AllowedRoots,
 		EventBus:     bus,
-	}, pathChecker, hostGuard)
+	}, pathChecker, hostGuard, projectService)
 
 	httpServer := &http.Server{
 		Addr:              appConfig.ListenAddr,

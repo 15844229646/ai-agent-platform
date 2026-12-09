@@ -17,6 +17,7 @@ import (
 
 	"github.com/acmpjob/ai-agent-platform/internal/database"
 	"github.com/acmpjob/ai-agent-platform/internal/event"
+	"github.com/acmpjob/ai-agent-platform/internal/project"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
 )
 
@@ -39,9 +40,12 @@ type Server struct {
 	info        ServerInfo
 	pathChecker *security.PathChecker
 	hostGuard   *security.HostGuard
+	// projects 为 nil 表示没有配置 allowed_roots，项目接口返回 503。
+	projects *project.Service
 }
 
 // New 创建 HTTP handler。pathChecker 为 nil 表示尚未配置授权目录（第一阶段允许）。
+// projectService 为 nil 时项目接口不可用（返回 503），不会静默放行。
 func New(
 	db *sql.DB,
 	bus *event.Bus,
@@ -49,6 +53,7 @@ func New(
 	info ServerInfo,
 	pathChecker *security.PathChecker,
 	hostGuard *security.HostGuard,
+	projectService *project.Service,
 ) http.Handler {
 	server := &Server{
 		db:          db,
@@ -57,6 +62,7 @@ func New(
 		info:        info,
 		pathChecker: pathChecker,
 		hostGuard:   hostGuard,
+		projects:    projectService,
 	}
 
 	router := chi.NewRouter()
@@ -74,10 +80,8 @@ func New(
 		router.Get("/system/info", server.handleSystemInfo)
 		router.Get("/ws", server.handleWebSocket)
 
-		// 以下路由在后续阶段接入，当前一律返回 501，避免前端误以为接口已实现。
-		router.Route("/projects", func(router chi.Router) {
-			router.HandleFunc("/*", notImplemented("project management"))
-		})
+		// 项目管理已实现（第二阶段）；其余路由仍是 501 占位。
+		server.registerProjectRoutes(router)
 		router.Route("/tasks", func(router chi.Router) {
 			router.HandleFunc("/*", notImplemented("task management"))
 		})

@@ -139,6 +139,14 @@ func (service *Service) List(
 	return service.store.List(ctx, status, limit, offset)
 }
 
+// Count 返回满足状态筛选的项目总数，用于列表分页信息。
+//
+// 与 List 分开查询：两次读之间可能有并发写入，total 与 items 不保证
+// 同一快照。V0.1 的控制台列表可以接受这一点；需要严格一致时再用 ReadTx 包住两次查询。
+func (service *Service) Count(ctx context.Context, status Status) (int, error) {
+	return service.store.Count(ctx, status)
+}
+
 // UpdateInput 是 PATCH /projects/{id} 的业务输入。
 //
 // 用指针区分「未提供」与「提供空值」：nil 表示不修改。
@@ -162,6 +170,15 @@ func (input UpdateInput) IsEmpty() bool {
 
 // Update 更新项目允许修改的字段。
 //
+// 状态生命周期（本阶段正式规则）：
+//
+//	active <-> paused
+//	active  -> archived（只能由 Delete）
+//	paused  -> archived（只能由 Delete）
+//	archived 是终态：不能 PATCH，也不能恢复
+//
+// 校验放在这里而不是 Handler：并发更新同样受约束，HTTP 层无法绕过。
+//
 // 读取与写入在同一个 WriteTx 内完成（SQLite IMMEDIATE 锁）：
 // 两个并发 PATCH 修改不同字段时，后一个会读到前一个已提交的结果，
 // 不会出现「用旧值覆盖新值」的丢失更新。
@@ -179,6 +196,11 @@ func (service *Service) Update(
 	projectRecord, err := service.store.FindByIDTx(ctx, tx, projectID)
 	if err != nil {
 		return nil, err
+	}
+
+	// archived 是终态：任何字段都不允许再改（包括把状态改回去）。
+	if projectRecord.Status == StatusArchived {
+		return nil, fmt.Errorf("%w: %s", ErrProjectArchived, projectID)
 	}
 
 	if input.IsEmpty() {
@@ -199,9 +221,14 @@ func (service *Service) Update(
 		projectRecord.TestCommand = strings.TrimSpace(*input.TestCommand)
 	}
 	if input.Status != nil {
+		// 归档只能走 Delete；PATCH 直接写 archived 会被拒绝。
+		if *input.Status == StatusArchived {
+			return nil, fmt.Errorf("%w: archive a project with DELETE", ErrProjectStatusConflict)
+		}
 		if !input.Status.IsValid() {
 			return nil, fmt.Errorf("%w: %s", ErrInvalidProjectStatus, *input.Status)
 		}
+		// 走到这里只剩 active / paused，二者可互相切换（含保持原值）。
 		projectRecord.Status = *input.Status
 	}
 

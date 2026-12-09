@@ -75,6 +75,14 @@ var (
 
 	// ErrInvalidProjectStatus 表示传入了未知的项目状态。
 	ErrInvalidProjectStatus = errors.New("invalid project status")
+
+	// ErrProjectArchived 表示项目已归档。archived 是终态：不能 PATCH，
+	// 也不能通过任何更新接口恢复（docs/development-roadmap.md 的项目生命周期）。
+	ErrProjectArchived = errors.New("project is archived")
+
+	// ErrProjectStatusConflict 表示状态变更不符合生命周期规则
+	// （例如试图通过 PATCH 把项目改成 archived，归档只能走 Delete）。
+	ErrProjectStatusConflict = errors.New("project status transition is not allowed")
 )
 
 // NewNotFoundError 构造带项目 ID 的未找到错误。

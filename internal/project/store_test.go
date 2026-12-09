@@ -401,3 +401,45 @@ func TestStoreListStableOrderOnTie(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreCountByStatus(t *testing.T) {
+	db := openMigratedProjectDatabase(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	stamp := time.Date(2026, 12, 9, 7, 0, 0, 0, time.UTC)
+
+	insertProjectThroughStore(t, db, newTestProject(
+		"count-a", "a", "/srv/count/a", StatusActive, stamp))
+	insertProjectThroughStore(t, db, newTestProject(
+		"count-b", "b", "/srv/count/b", StatusActive, stamp))
+	insertProjectThroughStore(t, db, newTestProject(
+		"count-c", "c", "/srv/count/c", StatusArchived, stamp))
+
+	total, err := store.Count(ctx, "")
+	if err != nil {
+		t.Fatalf("count all: %v", err)
+	}
+	if total != 3 {
+		t.Errorf("count all = %d, want 3", total)
+	}
+
+	activeTotal, err := store.Count(ctx, StatusActive)
+	if err != nil {
+		t.Fatalf("count active: %v", err)
+	}
+	if activeTotal != 2 {
+		t.Errorf("count active = %d, want 2", activeTotal)
+	}
+
+	archivedTotal, err := store.Count(ctx, StatusArchived)
+	if err != nil {
+		t.Fatalf("count archived: %v", err)
+	}
+	if archivedTotal != 1 {
+		t.Errorf("count archived = %d, want 1", archivedTotal)
+	}
+
+	if _, err := store.Count(ctx, Status("deleted")); !errors.Is(err, ErrInvalidProjectStatus) {
+		t.Fatalf("count invalid status = %v, want ErrInvalidProjectStatus", err)
+	}
+}

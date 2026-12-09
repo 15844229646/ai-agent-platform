@@ -253,6 +253,26 @@ func (store *Store) List(ctx context.Context, status Status, limit, offset int) 
 	return records, nil
 }
 
+// Count 返回满足状态筛选的项目总数，供列表分页信息使用。
+func (store *Store) Count(ctx context.Context, status Status) (int, error) {
+	if status != "" && !status.IsValid() {
+		return 0, fmt.Errorf("%w: %s", ErrInvalidProjectStatus, status)
+	}
+
+	query := `SELECT COUNT(*) FROM projects`
+	arguments := make([]any, 0, 1)
+	if status != "" {
+		query += ` WHERE status = ?`
+		arguments = append(arguments, string(status))
+	}
+
+	var total int
+	if err := store.db.QueryRowContext(ctx, query, arguments...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count projects: %w", err)
+	}
+	return total, nil
+}
+
 func boolToInteger(value bool) int {
 	if value {
 		return 1

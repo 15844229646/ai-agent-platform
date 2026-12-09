@@ -54,6 +54,8 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 { "items": [ ... ], "has_more": true, "next_cursor": "MjAyNi0xMi0wOC4uLnwwMTkz..." }
 ```
 
+**当前实现差异（阶段 2-A2-2）**：单资源响应直接返回对象本身（不额外包 `data`）；错误为 `{"error": {...}}`；项目列表暂用 `limit/offset` 并返回 `items/total/limit/offset`（见 2.2.3），上面的复合游标用于任务增量查询（规划）。
+
 错误统一，必带 `request_id`：
 
 ```json
@@ -66,6 +68,8 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
   }
 }
 ```
+
+> **当前实现**：响应体只有 `error.code` / `error.message` / `error.details`，`request_id` 尚未写入（`RequestID` 中间件已生成，仅用于日志；见 2.2.8 已知缺口）。
 
 ### 1.5 错误码总表
 
@@ -87,6 +91,12 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 409 | `agent_name_taken` | Agent 名称已存在且未停用 |
 | 409 | `enrollment_used` | 配对凭据已用尽 |
 | 409 | `conflict` | 唯一约束冲突（如项目路径重复、artifact_id 冲突且内容不同） |
+| 400 | `invalid_json` | **项目接口**：JSON 语法错误、空 body、多个 JSON 值（见 2.2.8） |
+| 403 | `project_path_forbidden` | **项目接口**：`root_path` 不在 `allowed_roots` 内 |
+| 404 | `project_not_found` | **项目接口**：项目不存在（含非法 ID） |
+| 409 | `project_already_exists` | **项目接口**：`root_path_key` 重复 |
+| 409 | `project_status_conflict` | **项目接口**：归档是终态；PATCH 试图设置 `archived` |
+| 503 | `service_unavailable` | **项目接口**：未配置 `allowed_roots`，项目服务不可用 |
 | 410 | `enrollment_expired` | 配对凭据过期或已撤销 |
 | 413 | `payload_too_large` | 单请求/单条/总容量超限 |
 | 422 | `validation_failed` | 业务校验失败（路径格式、模型不在能力列表） |
@@ -98,6 +108,8 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 ### 1.6 分页与增量查询
 
 **普通分页**（列表页）：`?limit=50&offset=0`，`limit` 默认 50、上限 200。
+
+> 项目列表（2.2.3）当前使用这一规则，并额外返回 `total`（列表与计数是两次查询，非一致性快照）。下面的复合游标用于任务增量同步，尚未用于项目列表。
 
 **增量同步**（断线补齐、轮询）用复合游标：
 
@@ -133,6 +145,10 @@ GET /api/v1/tasks?cursor=<next_cursor>&limit=200
 3. **CORS**：只精确回显命中来源，`Vary: Origin`，不发 `Access-Control-Allow-Credentials`，**永不用 `*`**。
 4. **WebSocket**：同样校验 Host + Origin，在 `Upgrade` 之前拒绝（返回 403 而非 101）。
 
+**这不是身份认证。** V0.1 没有用户账号、登录、Token 或 RBAC：能直接访问 Hub 的本机进程不受 Host/Origin 限制（curl 与本地程序不带 `Origin`，会被放行）。Host/Origin 只能挡住浏览器跨站请求与 DNS rebinding，不能替代鉴权。
+
+因此网络暴露面必须靠监听地址控制：默认 `127.0.0.1:8765`；`config.validate` 拒绝非回环地址，除非显式设置 `allow_non_loopback=true`；当前 `main` 在非回环监听时还会因缺少显式 allowed origins 而拒绝启动。项目接口与其他控制台接口具有同样的边界，没有额外认证。
+
 ### 1.8 健康检查（路径与 Base URL 一致性的说明）
 
 ```http
@@ -164,18 +180,20 @@ GET /readyz   → 200 {"status":"ready","migration_version":3}；503 不可用
 
 约定：**501 只在第二阶段进行中短暂存在**。某个端点一旦实现，就不允许再返回 501。控制台对 501 的展示统一为「该功能将在第 N 阶段实现」，与文档路线图一致，不写成「出错了」。
 
+> 阶段 2-A2-2 已实现项目管理的五个端点（见 2.2），不再返回 501。其余项目子资源（`git` / `verify` / `opencode-config`）尚未注册路由，当前返回 404；接入时应直接实现，不要退回 501。
+
 ## 2. 项目
 
 ```http
-GET    /api/v1/projects                     列表（?status=&cursor=）
-POST   /api/v1/projects                     创建
-GET    /api/v1/projects/{id}                详情
-PATCH  /api/v1/projects/{id}                更新（name/description/test_command/status）
-DELETE /api/v1/projects/{id}                归档
-GET    /api/v1/projects/{id}/git            Worker 回填的 Git 概览
-POST   /api/v1/projects/{id}/verify         请求 Worker 重新验证路径（第二阶段）
-GET    /api/v1/projects/{id}/opencode-config        获取受控配置模板（Hub 返回内容，不碰项目目录）
-POST   /api/v1/worker/projects/{id}/opencode-config/report   Worker 上报写入结果
+GET    /api/v1/projects                     列表（?status=&limit=&offset=）      ✅ 已实现（2-A2-2）
+POST   /api/v1/projects                     创建                                ✅ 已实现（2-A2-2）
+GET    /api/v1/projects/{id}                详情                                ✅ 已实现（2-A2-2）
+PATCH  /api/v1/projects/{id}                更新（name/description/test_command/status） ✅ 已实现（2-A2-2）
+DELETE /api/v1/projects/{id}                归档（archived，不物理删除）        ✅ 已实现（2-A2-2）
+GET    /api/v1/projects/{id}/git            Worker 回填的 Git 概览              ⏳ 未实现（当前 404）
+POST   /api/v1/projects/{id}/verify         请求 Worker 重新验证路径（第二阶段） ⏳ 未实现（当前 404）
+GET    /api/v1/projects/{id}/opencode-config        获取受控配置模板            ⏳ 未实现（当前 404）
+POST   /api/v1/worker/projects/{id}/opencode-config/report   Worker 上报写入结果   ⏳ 未实现（当前 501）
 ```
 
 ### 2.1 职责划分（关键契约）
@@ -187,14 +205,14 @@ POST   /api/v1/worker/projects/{id}/opencode-config/report   Worker 上报写入
 | 路径格式（绝对路径、无 `..`、无 UNC） | ✅ | ✅（再验一次，双保险） |
 | `allowed_roots` 白名单 | ✅ | ✅（本地 ∩ Hub 策略） |
 | 重复路径（`root_path_key` 唯一） | ✅ | — |
-| 目录真实存在 | ⚠️ 仅尽力而为（Hub 与项目同机时可查） | ✅ **权威** |
+| 目录真实存在 | ❌ 不检查（只做词法授权，不 `os.Stat`、不 `EvalSymlinks`） | ✅ **权威** |
 | 是 Git 工作区 | ❌ 不执行 git | ✅ 权威 |
 | Git 顶层目录 == root_path | ❌ | ✅ 权威 |
 | 符号链接 / junction 风险 | ❌ | ✅ 权威 |
 | 实际文件读写 | ❌ 永不 | ✅ 独占 |
 | **`opencode.jsonc` 写入** | ❌ 只提供模板内容 | ✅ **唯一写入方** |
 
-Hub 侧的「目录存在性」检查是**尽力而为**：Hub 与 Worker 在同一台机器时它有意义（能提前给出友好错误），但不作为安全边界。**安全性由 Worker 的校验负责**，因为只有 Worker 真正打开文件。
+Hub 侧**不做目录存在性检查**：阶段 2-A2-2 的实现只用 `PathChecker.AuthorizeLexical` 做纯词法判断，不访问文件系统、不解析符号链接、不执行 git。创建成功只表示「路径格式合法且在白名单内」，不表示 Worker 已确认目录可用。**安全性由 Worker 的校验负责**，因为只有 Worker 真正打开文件。
 
 ### 2.1.1 `opencode.jsonc` 的归属（第三轮定案）
 
@@ -295,7 +313,13 @@ Hub 收到后：
 | 权限模型失效 | 一旦 Hub 能写项目里的任一文件，白名单校验就形同虚设 |
 | Hub 不知道真实文件系统状态 | 只有 Worker 能做 junction 校验、能感知文件被占用 |
 
-### 2.2 创建
+### 2.2 项目管理接口（阶段 2-A2-2 已实现）
+
+五个项目管理端点已实现并通过 HTTP 集成测试。HTTP 层只负责解析参数与映射错误，所有落库操作都经过 `project.Service`（Handler 不写 SQL、不直接调用 Repository）。
+
+共同约定见 2.2.1，各端点细节见 2.2.2–2.2.6，状态规则与安全边界见 2.2.7–2.2.8。
+
+以下为创建请求示例。
 
 ```json
 {
@@ -307,34 +331,146 @@ Hub 收到后：
 }
 ```
 
-Hub 校验顺序：
+#### 2.2.1 通用约定
 
-1. `root_path` 非空、绝对路径。
-2. 原始输入不含 `..` 组件、不是 UNC / 设备路径 → 否则 422。
-3. 规范化后必须在 `allowed_roots` 内 → 否则 403 `forbidden`。
-4. `root_path_key`（小写、正斜杠、去尾斜杠）不得重复 → 否则 409 `conflict`。
-5. **不**校验 `git`：Hub 不执行 git 命令。
+- 单资源响应直接返回项目对象（不额外包 `data`）；错误统一为 `{"error":{"code","message","details"}}`。
+- 时间一律 `YYYY-MM-DDTHH:mm:ss.sssZ`；ID 由服务端生成（UUIDv7），不接受客户端指定。
+- `root_path` 以正斜杠形式存储；`root_path_key`（小写 + 正斜杠）只用于唯一约束，不出现在响应中。
+- 请求体上限 1 MiB；必须是单个 JSON 对象；未知字段一律拒绝（`400 invalid_request`），JSON 语法错误或空 body 返回 `400 invalid_json`。
+- 当前错误响应尚未写入 `request_id`（`RequestID` 中间件已生成，仅用于日志，见 2.2.8 已知缺口）。
 
-响应中 `verification` 字段说明验证状态：
+#### 2.2.2 创建
+
+请求体字段：`name`（必填）、`root_path`（必填）、`description`（可选）、`test_command`（可选）、`default_branch`（可选，缺省 `main`）。
+
+Hub 校验顺序（全部是纯词法判断，不访问文件系统）：
+
+1. `name` 去空白后非空、不超过 100 个字符、不含控制字符 → 否则 `400 invalid_request`。
+2. `root_path` 非空、绝对路径；原始输入不含 `..` 组件、不是 UNC / 设备路径 → 否则 `400 invalid_request`。
+3. 规范化后必须在 `allowed_roots` 内 → 否则 `403 project_path_forbidden`。
+4. `root_path_key` 不得重复 → 否则 `409 project_already_exists`。数据库唯一索引是最终保障：并发创建同一路径只会成功一个。
+5. **不**校验目录是否存在、**不**执行 git：Hub 不接触项目目录。
+
+成功返回 `201` 与完整项目对象：
 
 ```json
 {
-  "id": "01937...",
+  "id": "0193...",
   "name": "ai-agent-platform",
-  "root_path": "D:\\.AcmpJob\\ai-agent-platform",
+  "description": "",
+  "root_path": "D:/.AcmpJob/ai-agent-platform",
   "status": "active",
-  "verification": {
-    "hub_path_exists": true,
-    "worker_verified": false,
-    "verified_at": null,
-    "git_root": "",
-    "is_worktree": null,
-    "blocking": true
-  }
+  "test_command": "go build ./... && go test ./...",
+  "default_branch": "main",
+  "is_worktree": false,
+  "git_root": "",
+  "verified_at": null,
+  "policy_version": 0,
+  "created_at": "2026-12-09T03:14:15.926Z",
+  "updated_at": "2026-12-09T03:14:15.926Z"
 }
 ```
 
-`blocking=true` 表示「尚未被 Worker 验证，任务可创建但不会被派发」（见 4.4 领取时的 `path_unverified` 处理）。这样避免了「Hub 假装知道是 Git 仓库」的假数据，也避免了「必须等 Worker 在跑才能建项目」的不可用。
+`is_worktree` / `git_root` / `verified_at` / `policy_version` 是 Worker 后续回填的只读字段；创建后为空值表示「尚未由 Worker 验证」，**不代表目录不存在或不是 Git 仓库**。
+
+#### 2.2.3 列表
+
+```http
+GET /api/v1/projects?status=active&limit=20&offset=0
+```
+
+| 参数 | 规则 |
+|---|---|
+| `limit` | 缺省 50；必须是正整数；上限 200（超过按 200 处理） |
+| `offset` | 缺省 0；必须是 `>= 0` 的整数 |
+| `status` | 缺省返回全部；否则只能是 `active` / `paused` / `archived` |
+
+响应：
+
+```json
+{ "items": [ ... ], "total": 3, "limit": 20, "offset": 0 }
+```
+
+- 排序固定为 `updated_at DESC, id DESC`，第二排序键保证分页稳定。
+- 参数不合法返回 `400 invalid_request`。
+- `total` 与 `items` 是两次查询，**不是一致性快照**；并发写入时可能略有偏差。
+- 本阶段使用 limit/offset；复合游标留给任务增量查询（见 1.6）。
+
+#### 2.2.4 详情
+
+```http
+GET /api/v1/projects/{id}
+```
+
+返回完整项目对象。不存在或 ID 格式无效均返回 `404 project_not_found`（不暴露 ID 格式规则）。
+
+#### 2.2.5 更新
+
+```http
+PATCH /api/v1/projects/{id}
+{ "name": "二期", "description": "", "test_command": "go test -race ./...", "status": "paused" }
+```
+
+| 字段 | 规则 |
+|---|---|
+| `name` | 与创建相同：去空白非空、不超过 100 个字符、无控制字符 |
+| `description` | 可选；显式传空串表示清空 |
+| `test_command` | 可选；去首尾空白 |
+| `status` | 只能是 `active` / `paused`；`archived` 只能通过 `DELETE` |
+
+- 未提供的字段不修改；`{}` 空补丁返回 `400 invalid_request`。
+- `root_path` / `root_path_key` / `default_branch` 与 Worker 验证字段**不接受**：请求体一旦出现即按未知字段返回 `400 invalid_request`。
+- 读取、校验、写入在同一个 `BEGIN IMMEDIATE` 事务内完成，并发补丁不会互相覆盖。
+- 项目不存在 → `404 project_not_found`；项目已归档 → `409 project_status_conflict`。
+
+#### 2.2.6 归档
+
+```http
+DELETE /api/v1/projects/{id}
+```
+
+- 语义是**归档**（`status=archived`），不物理删除。`tasks.project_id` 外键为 `ON DELETE RESTRICT`，历史任务永远保留。
+- 成功返回 `200` 与归档后的项目对象。
+- 重复归档幂等：仍返回 `200`，且不刷新 `updated_at`。
+- 项目不存在 → `404 project_not_found`。
+- 归档后详情与 `?status=archived` 列表仍可查；该项目的 `pending` 任务不会再被 Worker 领取（候选查询与领取事务都校验 `projects.status='active'`）。
+
+#### 2.2.7 项目状态与不可变字段
+
+```text
+active <-> paused
+active  -> archived   （只能通过 DELETE）
+paused  -> archived   （只能通过 DELETE）
+archived 是终态：不能 PATCH，也不能恢复为 active / paused
+```
+
+| 字段 | 可变性 |
+|---|---|
+| `name` / `description` / `test_command` | 可 PATCH |
+| `status` | 仅 `active` ↔ `paused`；归档走 `DELETE` |
+| `root_path` / `root_path_key` | **不可变**（V0.1，见 2.3） |
+| `default_branch` | 创建后不可变 |
+| `is_worktree` / `git_root` / `verified_at` / `policy_version` | 仅 Worker 验证流程可写，控制台接口不可改 |
+
+规则实现在 `internal/project` 领域层（`Service.Update` / `Service.Delete`），不在 HTTP Handler，因此并发更新同样受约束。
+
+#### 2.2.8 错误码与安全边界
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `invalid_request` | 缺必填、名称/路径格式不合法、空补丁、字段类型错、未知或不可变字段、body 超过 1 MiB |
+| 400 | `invalid_json` | JSON 语法错误、空 body、包含多个 JSON 值 |
+| 403 | `project_path_forbidden` | `root_path` 不在 `allowed_roots` 内 |
+| 404 | `project_not_found` | 项目不存在（含非法 ID） |
+| 409 | `project_already_exists` | `root_path_key` 重复 |
+| 409 | `project_status_conflict` | 归档项目被更新；PATCH 试图设置 `archived` |
+| 500 | `internal_error` | 未预期错误（细节只进日志，不回传 SQL 或路径） |
+| 503 | `service_unavailable` | 未配置 `allowed_roots`，项目服务不可用（不会静默放行） |
+| 503 | `request_cancelled` | 请求 context 被取消或超时（不吞掉取消信号） |
+
+**认证边界（重要）**：V0.1 **没有用户账号、登录、Token 或 RBAC**。控制台接口只依赖 1.7 的 Host + Origin 校验，它**不是身份认证**：能直接访问回环地址的本机进程不受其限制（curl 或其他本地程序不带 Origin 会被放行）。因此 Hub 必须只监听 `127.0.0.1`（默认值）；`allow_non_loopback` 只是显式开关，当前入口在非回环监听时还会因缺少显式 origins 而拒绝启动。
+
+已知缺口：错误响应尚未写入 `request_id`（中间件已生成，仅用于日志）；目录存在性、符号链接与 Git 工作区验证由 Worker 阶段补齐。
 
 ### 2.3 root_path 不可修改（V0.1）
 
@@ -343,17 +479,23 @@ PATCH /api/v1/projects/{id}
 { "root_path": "D:\\other" }
 → 400 invalid_request
   {"code":"invalid_request",
-   "message":"root_path is immutable in V0.1; archive this project and create a new one"}
+   "message":"request contains a field that is not allowed"}
 ```
+
+实现方式：`project.UpdateInput` 中**没有** `root_path` 字段，HTTP 层启用了 `DisallowUnknownFields`。因此请求体出现 `root_path` / `root_path_key` / `default_branch` / `is_worktree` / `git_root` / `verified_at` / `policy_version` 都会直接返回 400，不会「静默忽略后当作更新成功」。
 
 理由：
 
 - 修改路径会让后续任务静默指向另一份代码，而历史 execution 里保存的是旧路径，审计与 diff 全部对不上。
 - 若允许修改，`allowed_roots` 校验必须重跑，且 Worker 的缓存（`git_root`、`verified_at`）全部失效，容易漏掉一个环节。
 
+`default_branch` 同样在创建后不可修改：它会影响 Worker 的分支采集语义，变更需要与 Git 缓存一起失效，V0.1 不提供。
+
 正确做法：归档旧项目（`DELETE`）→ 创建新项目。历史任务仍指向旧项目，语义清晰。
 
-### 2.4 Git 概览
+### 2.4 Git 概览（规划，尚未实现）
+
+> 当前路由未注册，`GET /api/v1/projects/{id}/git` 返回 404。以下为目标设计，待 Worker 阶段实现。
 
 ```http
 GET /api/v1/projects/{id}/git
