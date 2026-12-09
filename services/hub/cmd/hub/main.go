@@ -55,10 +55,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	if err := appConfig.ValidateArtifactsLocation(); err != nil {
+	if err := appConfig.EnsureDataDir(); err != nil {
 		return err
 	}
-	if err := appConfig.EnsureDataDir(); err != nil {
+	// 启动时用真实物理路径校验 Artifacts 根与 allowed_roots 不重叠。
+	if err := appConfig.ValidateArtifactsLocation(); err != nil {
 		return err
 	}
 

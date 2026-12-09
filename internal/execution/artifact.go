@@ -19,6 +19,7 @@ import (
 
 	"github.com/acmpjob/ai-agent-platform/internal/database"
 	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/security"
 )
 
 // Artifact 上传限制。所有上限都在服务端强制执行，不依赖 Worker 自报。
@@ -60,6 +61,14 @@ var (
 	ErrArtifactUploadInProgress     = errors.New("artifact upload is already in progress")
 	ErrArtifactConflict             = errors.New("artifact id conflicts with existing artifact")
 	ErrArtifactNotFound             = errors.New("artifact not found")
+)
+
+// 文件系统与提交钩子：生产环境使用默认实现，测试可替换以注入异常。
+var (
+	artifactSyncFile    = func(file *os.File) error { return file.Sync() }
+	artifactCloseFile   = func(file *os.File) error { return file.Close() }
+	artifactRenameFile  = func(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
+	artifactCommitReady = func(tx *sql.Tx) error { return tx.Commit() }
 )
 
 // ArtifactUpload 是一次上传请求的服务端输入。
@@ -321,7 +330,7 @@ func (service *Service) UploadArtifact(
 		service.removeArtifactFile(relativePath)
 		return nil, fmt.Errorf("%w: artifact state changed during upload", ErrArtifactConflict)
 	}
-	if err := tx2.Commit(); err != nil {
+	if err := artifactCommitReady(tx2); err != nil {
 		// Rename 已成功但 DB 提交失败：删除最终文件，记录会停在 uploading，
 		// 由启动清理转为 failed，绝不会自动恢复为 ready。
 		service.removeArtifactFile(relativePath)
@@ -474,7 +483,7 @@ func (service *Service) writeArtifactFile(
 	if err != nil {
 		return "", 0, "", wrapArtifactIO("create temporary file", err)
 	}
-	resolvedTemp, resolveErr := resolveOpenedPath(fileHandle)
+	resolvedTemp, resolveErr := security.ResolveRealFile(fileHandle)
 	if resolveErr != nil || !pathWithinRoot(resolvedRoot, resolvedTemp) {
 		fileHandle.Close()
 		os.Remove(tempPath)
@@ -486,8 +495,8 @@ func (service *Service) writeArtifactFile(
 		io.MultiWriter(fileHandle, hasher),
 		io.LimitReader(content, MaxArtifactFileBytes+1),
 	)
-	syncErr := fileHandle.Sync()
-	closeErr := fileHandle.Close()
+	syncErr := artifactSyncFile(fileHandle)
+	closeErr := artifactCloseFile(fileHandle)
 	if copyErr != nil {
 		os.Remove(tempPath)
 		return "", 0, "", wrapArtifactIO("write temporary file", copyErr)
@@ -528,7 +537,7 @@ func (service *Service) writeArtifactFile(
 		os.Remove(tempPath)
 		return "", 0, "", ErrArtifactConflict
 	}
-	if err := os.Rename(tempPath, finalPath); err != nil {
+	if err := artifactRenameFile(tempPath, finalPath); err != nil {
 		os.Remove(tempPath)
 		return "", 0, "", wrapArtifactIO("rename temporary file", err)
 	}
@@ -656,7 +665,7 @@ func (service *Service) OpenArtifactDownload(
 		return nil, ErrArtifactNotFound
 	}
 	resolvedRoot, rootErr := resolveExistingPath(root)
-	resolvedFile, fileErr := resolveOpenedPath(fileHandle)
+	resolvedFile, fileErr := security.ResolveRealFile(fileHandle)
 	if rootErr != nil || fileErr != nil || !pathWithinRoot(resolvedRoot, resolvedFile) {
 		// symlink / junction 指向存储根之外：按不存在处理。
 		fileHandle.Close()
@@ -813,14 +822,9 @@ func (service *Service) CleanupArtifacts(ctx context.Context) (*ArtifactCleanupR
 	return result, nil
 }
 
-// resolveExistingPath 打开已存在的文件或目录，返回解析后的真实路径。
+// resolveExistingPath 返回已存在路径的真实物理路径（symlink / junction 解析）。
 func resolveExistingPath(path string) (string, error) {
-	handle, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer handle.Close()
-	return resolveOpenedPath(handle)
+	return security.ResolveRealPath(path)
 }
 
 // pathWithinRoot 判断 target 是否等于 root 或位于其下。

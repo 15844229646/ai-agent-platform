@@ -1012,3 +1012,57 @@ func TestUploadArtifactReadyMissingFileIsRepaired(t *testing.T) {
 		t.Errorf("artifact file not restored: %v", err)
 	}
 }
+
+func insertArtifactWithStatus(
+	t *testing.T, env *testEnv, taskID, executionID, artifactID, status string, sizeBytes int64,
+) {
+	t.Helper()
+	now := domain.NowText()
+	if _, err := env.db.Exec(`
+		INSERT INTO task_artifacts
+		    (id, task_id, execution_id, artifact_type, status, file_path,
+		     size_bytes, sha256, stored_sha256, upload_started_at, ready_at, created_at)
+		VALUES (?, ?, ?, 'git_diff', ?, '', ?, '', '', ?, NULL, ?)`,
+		artifactID, taskID, executionID, status, sizeBytes, now, now); err != nil {
+		t.Fatalf("insert %s artifact %s: %v", status, artifactID, err)
+	}
+}
+
+func TestUploadArtifactFailedRecordsDoNotConsumeQuota(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-artifact-failed-quota")
+	for index := 0; index < execution.MaxArtifactsPerExecution+10; index++ {
+		insertArtifactWithStatus(t, env, claim.TaskID, claim.ExecutionID,
+			"failed-"+itoaTest(index), "failed", execution.MaxArtifactFileBytes)
+	}
+	content := []byte("x")
+	if _, err := uploadArtifact(t, env, claim, domain.NewID(), "git_diff", "", content); err != nil {
+		t.Fatalf("upload after failed records: %v", err)
+	}
+}
+
+func TestUploadArtifactUploadingReservationCountsTowardLimits(t *testing.T) {
+	// 全局：其他 execution 的 uploading 预留也必须计入。
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-artifact-reserve")
+	otherClaim := claimedForReport(t, env, "task-artifact-reserve-other")
+	insertArtifactWithStatus(t, env, otherClaim.TaskID, otherClaim.ExecutionID,
+		"reserved-global", "uploading", execution.MaxTotalArtifactBytes)
+	content := []byte("x")
+	if _, err := uploadArtifact(t, env, claim, domain.NewID(), "git_diff", "", content); !errors.Is(
+		err, execution.ErrArtifactLimitExceeded) {
+		t.Fatalf("global uploading reservation = %v, want ErrArtifactLimitExceeded", err)
+	}
+
+	// 单 execution：20 个 uploading 预留同样占数量名额。
+	countEnv := newTestEnv(t)
+	countClaim := claimedForReport(t, countEnv, "task-artifact-reserve-count")
+	for index := 0; index < execution.MaxArtifactsPerExecution; index++ {
+		insertArtifactWithStatus(t, countEnv, countClaim.TaskID, countClaim.ExecutionID,
+			"reserved-"+itoaTest(index), "uploading", 1)
+	}
+	if _, err := uploadArtifact(t, countEnv, countClaim, domain.NewID(), "git_diff", "", content); !errors.Is(
+		err, execution.ErrArtifactLimitExceeded) {
+		t.Fatalf("per-execution uploading count = %v, want ErrArtifactLimitExceeded", err)
+	}
+}

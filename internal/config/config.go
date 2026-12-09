@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/acmpjob/ai-agent-platform/internal/security"
 )
 
 // Config 是 Hub 的启动级配置。
@@ -181,17 +183,31 @@ func (cfg *Config) ArtifactsDir() string {
 	return filepath.Join(cfg.DataDir, "artifacts")
 }
 
-// ValidateArtifactsLocation 确保 Artifact 根目录不与任何 allowed_roots 重叠。
+// ValidateArtifactsLocation 确保 Artifact 根目录与任何 allowed_roots 在
+// **真实物理路径**层面不重叠。
 //
 // 双向检查：Artifacts 位于项目根内会污染工作区；项目根位于 Artifacts 内
 // 会让「清理孤儿文件」有机会碰触项目文件。两者都拒绝启动。
+//
+// 所有路径都必须实际存在且可解析（含 symlink / junction）。解析失败即
+// 拒绝启动，绝不降级成词法比较后继续运行。
 func (cfg *Config) ValidateArtifactsLocation() error {
 	artifactsDir := cfg.ArtifactsDir()
+	resolvedArtifacts, err := security.ResolveRealPath(artifactsDir)
+	if err != nil {
+		return fmt.Errorf("resolve artifacts dir %s: %w", artifactsDir, err)
+	}
+
 	for _, rootPath := range cfg.AllowedRoots {
-		if pathsOverlap(rootPath, artifactsDir) {
+		resolvedRoot, err := security.ResolveRealPath(rootPath)
+		if err != nil {
+			return fmt.Errorf("resolve allowed root %s: %w", rootPath, err)
+		}
+		if pathsOverlap(resolvedRoot, resolvedArtifacts) {
 			return fmt.Errorf(
-				"artifacts dir %s overlaps allowed root %s; "+
-					"move data_dir outside allowed_roots", artifactsDir, rootPath)
+				"artifacts dir %s (resolved %s) overlaps allowed root %s (resolved %s); "+
+					"move data_dir outside allowed_roots",
+				artifactsDir, resolvedArtifacts, rootPath, resolvedRoot)
 		}
 	}
 	return nil

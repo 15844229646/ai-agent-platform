@@ -586,6 +586,8 @@ Hub（只操作自己的 data/artifacts/，永不碰项目目录）：
 
 **关键点**：
 
+- 启动时把 `<data_dir>/artifacts` 与所有 `allowed_roots` 解析成真实物理路径（Windows 使用句柄路径，识别 junction/symlink），双向检查包含关系；任一路径无法解析即拒绝启动。
+
 - 文件写入在事务**之外**。SQLite 单写者 + `busy_timeout(5000)` 要求事务必须短，把 fsync 放进事务会让所有其他写操作排队。
 - `os.Rename` 在同一目录内是原子的（Windows 的 `MoveFileEx` 在目标不存在时也是原子替换）。因此 `.tmp` 必须与目标同目录，不能放临时目录再跨盘移动。
 - 若第 5 步失败（进程崩溃），会留下「文件已就位但库里仍是 uploading」的记录。这由下面的清理任务处理。

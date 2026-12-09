@@ -1,6 +1,6 @@
 //go:build windows
 
-package execution
+package security
 
 import (
 	"os"
@@ -13,11 +13,11 @@ import (
 // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0；x/sys/windows 未导出这两个常量。
 const fileNameNormalizedVolumeDos = 0
 
-// resolveOpenedPath 返回已打开句柄的真实路径（含 junction / symlink 解析）。
+// ResolveRealFile 返回已打开句柄的真实物理路径（含 junction / symlink 解析）。
 //
 // 不能只用 filepath.EvalSymlinks：Windows junction 在该实现下可能保持链接路径，
 // 导致「根内路径指向根外目录」逃逸。GetFinalPathNameByHandle 由内核解析 reparse point。
-func resolveOpenedPath(file *os.File) (string, error) {
+func ResolveRealFile(file *os.File) (string, error) {
 	handle := windows.Handle(file.Fd())
 	buffer := make([]uint16, 512)
 	for {
@@ -39,4 +39,17 @@ func resolveOpenedPath(file *os.File) (string, error) {
 		raw = raw[len(`\\?\`):]
 	}
 	return filepath.Clean(raw), nil
+}
+
+// ResolveRealPath 打开已存在的文件或目录，返回其真实物理路径。
+//
+// 路径不存在、无权限或无法解析时返回错误；调用方必须拒绝启动或拒绝操作，
+// 不允许降级成词法判断。
+func ResolveRealPath(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	return ResolveRealFile(file)
 }

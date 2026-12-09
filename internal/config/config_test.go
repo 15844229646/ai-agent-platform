@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -109,41 +110,195 @@ func TestRejectsOutOfRangeSettings(t *testing.T) {
 	}
 }
 
-func TestValidateArtifactsLocation(t *testing.T) {
-	base := t.TempDir()
-	allowedRoot := filepath.Join(base, "projects")
-	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
-		t.Fatalf("mkdir allowed root: %v", err)
+func prepareArtifactsDir(t *testing.T, dataDir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dataDir, "artifacts"), 0o755); err != nil {
+		t.Fatalf("prepare artifacts dir: %v", err)
 	}
+}
 
-	separate := Config{DataDir: filepath.Join(base, "data"), AllowedRoots: []string{allowedRoot}}
-	if err := separate.ValidateArtifactsLocation(); err != nil {
-		t.Fatalf("separate dirs rejected: %v", err)
+func makeJunction(t *testing.T, linkPath, targetPath string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Skip("junction is Windows-only")
 	}
+	command := exec.Command("cmd", "/c", "mklink", "/J", linkPath, targetPath)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Skipf("cannot create junction: %v (%s)", err, strings.TrimSpace(string(output)))
+	}
+}
 
-	insideRoot := Config{
-		DataDir:      filepath.Join(allowedRoot, "data"),
-		AllowedRoots: []string{allowedRoot},
+func makeSymlink(t *testing.T, linkPath, targetPath string) {
+	t.Helper()
+	if err := os.Symlink(targetPath, linkPath); err == nil {
+		return
 	}
-	if err := insideRoot.ValidateArtifactsLocation(); err == nil {
-		t.Fatal("artifacts inside allowed root must be rejected")
-	}
-
-	rootInsideArtifacts := Config{
-		DataDir:      filepath.Join(base, "data2"),
-		AllowedRoots: []string{filepath.Join(base, "data2", "artifacts", "project")},
-	}
-	if err := rootInsideArtifacts.ValidateArtifactsLocation(); err == nil {
-		t.Fatal("allowed root inside artifacts must be rejected")
-	}
-
 	if runtime.GOOS == "windows" {
-		caseOnly := Config{
-			DataDir:      filepath.Join(base, "data3"),
-			AllowedRoots: []string{strings.ToUpper(filepath.Join(base, "data3", "artifacts"))},
+		command := exec.Command("cmd", "/c", "mklink", "/D", linkPath, targetPath)
+		if output, err := command.CombinedOutput(); err == nil {
+			return
+		} else {
+			t.Skipf("cannot create directory symlink (privilege): %v (%s)",
+				err, strings.TrimSpace(string(output)))
 		}
-		if err := caseOnly.ValidateArtifactsLocation(); err == nil {
+	}
+	t.Skip("symlink unavailable in this environment")
+}
+
+func TestValidateArtifactsLocationPhysical(t *testing.T) {
+	t.Run("separate dirs", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		prepareArtifactsDir(t, dataDir)
+		allowedRoot := filepath.Join(base, "projects")
+		if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+			t.Fatalf("mkdir allowed root: %v", err)
+		}
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{allowedRoot}}
+		if err := cfg.ValidateArtifactsLocation(); err != nil {
+			t.Fatalf("separate dirs rejected: %v", err)
+		}
+	})
+
+	t.Run("artifacts inside allowed root", func(t *testing.T) {
+		base := t.TempDir()
+		allowedRoot := filepath.Join(base, "projects")
+		dataDir := filepath.Join(allowedRoot, "data")
+		prepareArtifactsDir(t, dataDir)
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{allowedRoot}}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("artifacts inside allowed root must be rejected")
+		}
+	})
+
+	t.Run("allowed root inside artifacts", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		prepareArtifactsDir(t, dataDir)
+		allowedRoot := filepath.Join(dataDir, "artifacts", "project")
+		if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+			t.Fatalf("mkdir allowed root: %v", err)
+		}
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{allowedRoot}}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("allowed root inside artifacts must be rejected")
+		}
+	})
+
+	t.Run("prefix similar but not nested", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		prepareArtifactsDir(t, dataDir)
+		allowedRoot := filepath.Join(base, "data2")
+		if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+			t.Fatalf("mkdir allowed root: %v", err)
+		}
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{allowedRoot}}
+		if err := cfg.ValidateArtifactsLocation(); err != nil {
+			t.Fatalf("prefix-similar dirs rejected: %v", err)
+		}
+	})
+
+	t.Run("unresolvable artifacts", func(t *testing.T) {
+		base := t.TempDir()
+		cfg := Config{DataDir: filepath.Join(base, "missing-data")}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("missing artifacts dir must be rejected")
+		}
+	})
+
+	t.Run("unresolvable allowed root", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		prepareArtifactsDir(t, dataDir)
+		cfg := Config{
+			DataDir:      dataDir,
+			AllowedRoots: []string{filepath.Join(base, "missing-root")},
+		}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("missing allowed root must be rejected")
+		}
+	})
+
+	t.Run("windows case insensitive", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("Windows-only case-insensitive path test")
+		}
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "CaseData")
+		prepareArtifactsDir(t, dataDir)
+		caseVariant := strings.ToUpper(filepath.Join(dataDir, "artifacts"))
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{caseVariant}}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
 			t.Fatal("case-insensitive overlap must be rejected on Windows")
 		}
-	}
+	})
+
+	t.Run("junction artifacts into allowed root", func(t *testing.T) {
+		base := t.TempDir()
+		allowedRoot := filepath.Join(base, "projects")
+		target := filepath.Join(allowedRoot, "hidden")
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatalf("mkdir target: %v", err)
+		}
+		dataDir := filepath.Join(base, "data")
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatalf("mkdir data: %v", err)
+		}
+		makeJunction(t, filepath.Join(dataDir, "artifacts"), target)
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{allowedRoot}}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("junction artifacts into allowed root must be rejected")
+		}
+	})
+
+	t.Run("symlink artifacts into allowed root", func(t *testing.T) {
+		base := t.TempDir()
+		allowedRoot := filepath.Join(base, "projects")
+		target := filepath.Join(allowedRoot, "hidden")
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatalf("mkdir target: %v", err)
+		}
+		dataDir := filepath.Join(base, "data")
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatalf("mkdir data: %v", err)
+		}
+		makeSymlink(t, filepath.Join(dataDir, "artifacts"), target)
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{allowedRoot}}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("symlink artifacts into allowed root must be rejected")
+		}
+	})
+
+	t.Run("junction allowed root into artifacts", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		prepareArtifactsDir(t, dataDir)
+		target := filepath.Join(dataDir, "artifacts", "inner")
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatalf("mkdir target: %v", err)
+		}
+		linkPath := filepath.Join(base, "projects-link")
+		makeJunction(t, linkPath, target)
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{linkPath}}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("junction allowed root into artifacts must be rejected")
+		}
+	})
+
+	t.Run("symlink allowed root into artifacts", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		prepareArtifactsDir(t, dataDir)
+		target := filepath.Join(dataDir, "artifacts", "inner")
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatalf("mkdir target: %v", err)
+		}
+		linkPath := filepath.Join(base, "projects-link")
+		makeSymlink(t, linkPath, target)
+		cfg := Config{DataDir: dataDir, AllowedRoots: []string{linkPath}}
+		if err := cfg.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("symlink allowed root into artifacts must be rejected")
+		}
+	})
 }

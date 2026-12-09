@@ -1449,7 +1449,7 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/artifac
 <data_dir>/artifacts/<executionID>/<artifactID>.bin
 ```
 
-- 启动时校验 artifacts 根不在任何 `allowed_roots` 内，冲突则拒绝启动。
+- 启动时把 artifacts 根与每个 `allowed_roots` 都解析成**真实物理路径**（Windows 用句柄解析 junction/symlink），双向校验包含关系；任一路径不存在、无权限或无法解析都拒绝启动，不降级为词法比较。
 - 上传先写同目录 `.tmp`，校验通过后原子 Rename；文件 IO 在数据库事务之外。
 - 启动清理：超时 `uploading` → `failed`；删除超时临时文件与无主文件；`ready` 但文件缺失 → `failed`（保留记录）。不会把 `uploading` 自动恢复为 `ready`，也不会删除正常的 `ready` 文件。
 
