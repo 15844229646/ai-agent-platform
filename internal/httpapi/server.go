@@ -113,6 +113,12 @@ func New(
 				server.handleWorkerFailExecution)
 			router.With(server.workerAuth).Post("/executions/{executionID}/release",
 				server.handleWorkerReleaseExecution)
+			router.With(server.workerAuth).Post("/executions/{executionID}/logs",
+				server.handleWorkerAppendLogs)
+			router.With(server.workerAuth).Post("/executions/{executionID}/steps",
+				server.handleWorkerUpsertStep)
+			router.With(server.workerAuth).Post("/executions/{executionID}/commands",
+				server.handleWorkerReportCommand)
 			router.HandleFunc("/*", notImplemented("worker endpoints"))
 		})
 		router.Route("/dashboard", func(router chi.Router) {

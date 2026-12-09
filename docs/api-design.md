@@ -110,6 +110,7 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 400 | `invalid_pairing_code` | 配对码不存在或错误 |
 | 410 | `pairing_expired` | 配对码已过期 |
 | 409 | `pairing_consumed` | 配对码已被使用 |
+| 409 | `idempotency_conflict` | **Worker 过程数据上报**：同一 execution 的 `client_event_id` 已存在且内容不同 |
 | 409 | `project_already_exists` | **项目接口**：`root_path_key` 重复 |
 | 409 | `project_status_conflict` | **项目接口**：归档是终态；PATCH 试图设置 `archived` |
 | 503 | `service_unavailable` | **项目接口**：未配置 `allowed_roots`，项目服务不可用 |
@@ -1122,63 +1123,112 @@ Token 与归属通过后，`task_id` 一律取自 `execution.task_id`，客户�
 **任务已取消**：Worker 续租会收到 `409 cancel_requested`，应停止执行；随后 `complete` / `fail` / `release` 按「取消优先」结束，任务保持 `cancelled`。本阶段不实现主动推送取消事件，长轮询留待后续阶段。
 
 
-### 4.5 日志上报
+### 4.5 日志上报（阶段 2-A2-8 已实现）
 
 ```http
-POST /api/v1/worker/tasks/{id}/logs
+POST /api/v1/worker/executions/{executionID}/logs
+Authorization: Bearer agent_...
+X-Execution-Claim-Token: ct_...
+
 {
-  "execution_id": "01937...",
-  "claim_token": "ct_...",
   "logs": [
-    { "seq": 1, "level": "info", "source": "worker", "content": "claim acquired", "created_at": "2026-12-08T03:14:15.926Z" }
-  ]
-}
-```
-
-- `seq` 在本 execution 内从 1 单调递增，`UNIQUE(execution_id, seq)` + `INSERT OR IGNORE`。
-- 单次 ≤ 500 条，单条 `content` ≤ 8KB（按 UTF-8 边界截断并加 `…[truncated]`）。
-- 响应 `{"accepted": 12, "ignored": 2}`。
-- 限流：每 execution 每分钟 5000 条。
-
-### 4.6 步骤上报
-
-```http
-POST /api/v1/worker/tasks/{id}/steps
-{
-  "execution_id": "...",
-  "claim_token": "...",
-  "steps": [ { "step_index": 1, "step_name": "读取项目结构", "status": "completed", "result": "12 files" } ]
-}
-```
-
-- `step_index` 在本 execution 内从 1 递增（0 是 Hub 写的 `claimed`）。
-- `UNIQUE(execution_id, step_index)`，重复上报 upsert。
-
-### 4.7 命令上报
-
-```http
-POST /api/v1/worker/tasks/{id}/commands
-{
-  "execution_id": "...",
-  "claim_token": "...",
-  "commands": [
     {
-      "command_seq": 1,
-      "tool": "shell",
-      "command": "go test ./...",
-      "working_directory": "D:\\.AcmpJob\\ai-agent-platform",
-      "exit_code": 0,
-      "output_excerpt": "ok ... 0.32s",
-      "started_at": "2026-12-08T03:14:20.000Z",
-      "finished_at": "2026-12-08T03:14:21.834Z",
-      "approval_id": null,
-      "decision": "allowed"
+      "client_event_id": "evt-0001",
+      "level": "info",
+      "content": "开始分析项目结构",
+      "created_at": "2026-12-09T04:00:00.000Z"
     }
   ]
 }
 ```
 
-`decision`：`allowed` / `approved` / `denied` / `auto_rejected` / `not_executed`。
+- 单批 1–100 条；`logs: []` → `400 invalid_request`。
+- `client_event_id` 必填、≤ 100 字符，在同一 execution 内唯一；`level ∈ debug/info/warn/error`；`content` 非空、≤ 8192 字符。
+- `created_at` 可选，RFC3339 三位毫秒；省略时用服务端时间。
+- `seq` 由服务端在写事务内 `MAX(seq)+1` 生成，Worker 不能指定；`source` 固定 `worker`。
+- 入库前对 `content` 应用 `security.Redact`（Claim Token、Agent Token、API Key 等）。
+- 响应：
+
+```json
+{ "accepted": 2, "ignored": 0, "first_seq": 7, "last_seq": 8 }
+```
+
+- 幂等：同一 execution 下相同 `client_event_id` 且内容（level + 脱敏后 content）一致 → `200`，`ignored+1`，不重复插入；内容不同 → `409 idempotency_conflict`，整批回滚。
+- 不同 execution 可使用相同 `client_event_id`。
+
+### 4.6 步骤上报（阶段 2-A2-8 已实现）
+
+```http
+POST /api/v1/worker/executions/{executionID}/steps
+Authorization: Bearer agent_...
+X-Execution-Claim-Token: ct_...
+
+{ "step_index": 1, "step_name": "读取项目结构", "status": "running", "result": "" }
+```
+
+- `step_index` 取 1–10000；0 保留给 Hub 写入的 `claimed` 步骤。
+- `status` 只允许既有五种：`pending` / `running` / `completed` / `failed` / `skipped`，不新增状态。
+- 首次创建允许任意上述状态；创建后 `step_name` 不可修改。
+- 状态只允许前进：`pending → running → completed/failed/skipped`；同状态重复上报允许（更新 `result`），回退与终态修改 → `409 invalid_transition`。
+- `started_at` 首次进入非 `pending` 时由服务端写入；`finished_at` 进入终态时写入；之后不再覆盖。
+- `result` ≤ 8192 字符，入库前 Redact。
+- 响应：
+
+```json
+{
+  "step_index": 1,
+  "status": "completed",
+  "created": false,
+  "started_at": "2026-12-09T04:00:00.000Z",
+  "finished_at": "2026-12-09T04:00:05.000Z"
+}
+```
+
+### 4.7 命令上报（阶段 2-A2-8 已实现）
+
+```http
+POST /api/v1/worker/executions/{executionID}/commands
+Authorization: Bearer agent_...
+X-Execution-Claim-Token: ct_...
+
+{
+  "client_event_id": "cmd-0001",
+  "tool": "shell",
+  "command": "go test ./...",
+  "output_excerpt": "ok ... 0.32s",
+  "exit_code": 0,
+  "started_at": "2026-12-09T04:00:20.000Z",
+  "finished_at": "2026-12-09T04:00:21.834Z"
+}
+```
+
+- 每次请求写入一条命令记录。
+- `client_event_id` 必填、≤ 100，同一 execution 内唯一；`tool` ≤ 50；`command` 非空、≤ 4096；`output_excerpt` ≤ 8192；`exit_code` 可空，范围 -1～255；时间字段为 RFC3339，`finished_at` 不得早于 `started_at`。
+- `command` / `output_excerpt` 入库前 Redact。
+- 服务端固定：`command_seq = MAX(command_seq)+1`、`working_directory = ''`、`approval_id = NULL`、`decision = 'allowed'`。`decision='allowed'` 只表示「记录已写入」，**不代表审批通过**。
+- 请求体不接受 `approval_id` / `decision` / `working_directory` / `command_seq`（严格 JSON，出现即 `400`）。
+- 响应：
+
+```json
+{ "command_seq": 1, "created": true }
+```
+
+- 幂等：同一 execution 下相同 `client_event_id` 且内容（tool + command + output_excerpt + exit_code）一致 → `200`，`created=false`，返回已有 `command_seq`；内容不同 → `409 idempotency_conflict`。
+
+### 4.5–4.7 共同的授权与事务约束
+
+三个写入接口一律在**单个 `database.WriteTx`（BEGIN IMMEDIATE）**内完成：
+
+1. Worker Bearer 认证（身份只来自 Token）；
+2. `execution.agent_id` 等于认证 Worker，否则按 404 处理；
+3. Claim Token 常量时间比对；
+4. `execution.status = 'active'` 且租约未过期；
+5. 用数据库推导的 `project_id` / `task_id` / `execution_id` 调用 `VerifyExecutionScopeTx`；
+6. `tasks.cancel_requested = 0`；
+7. 执行写入。
+
+任一失败即回滚，不产生部分数据。`project_id` / `task_id` 不接受客户端传入。
+
 
 ### 4.8 审批请求
 

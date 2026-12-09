@@ -441,16 +441,22 @@ CREATE TABLE task_logs (
   source       TEXT NOT NULL DEFAULT 'worker'
                CHECK (source IN ('hub','worker','opencode','git','test')),
   content      TEXT NOT NULL,
-  created_at   TEXT NOT NULL
+  created_at   TEXT NOT NULL,
+  -- Worker 幂等键，同一 execution 内唯一；'' 表示历史/非 Worker 写入
+  client_event_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE UNIQUE INDEX ux_task_logs_execution_seq ON task_logs (execution_id, seq);
 CREATE INDEX ix_task_logs_execution ON task_logs (execution_id, seq);
+CREATE UNIQUE INDEX ux_task_logs_execution_event
+  ON task_logs (execution_id, client_event_id)
+  WHERE client_event_id <> '';
 ```
 
-- 唯一约束 `(execution_id, seq)`：`INSERT OR IGNORE` 实现重传幂等，且**不同轮次的 seq 互不干扰**。
+- 唯一约束 `(execution_id, seq)`：`seq` 由服务端在写事务内 `MAX(seq)+1` 生成，**不同轮次的 seq 互不干扰**。
+- `(execution_id, client_event_id)` 部分唯一索引用于重试幂等：同 ID 同内容视为重复（不插入），同 ID 不同内容返回 `409 idempotency_conflict`。
 - `task_id` 冗余保留：跨轮次查询（「这个任务的所有日志」）不需要 join。
-- 单条 `content` 截断到 8KB（按 UTF-8 边界），由写入侧切分。
+- 单条 `content` 上限 8192 字符，入库前 `security.Redact`。
 
 ### 2.9 task_commands
 
@@ -470,16 +476,23 @@ CREATE TABLE task_commands (
   approval_id       TEXT,                        -- 关联审批，无审批为 NULL
   decision          TEXT NOT NULL DEFAULT 'allowed'
                     CHECK (decision IN ('allowed','approved','denied','auto_rejected','not_executed')),
-  created_at        TEXT NOT NULL
+  created_at        TEXT NOT NULL,
+  -- Worker 幂等键，同一 execution 内唯一；'' 表示历史/非 Worker 写入
+  client_event_id   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE UNIQUE INDEX ux_task_commands_execution_seq ON task_commands (execution_id, command_seq);
 CREATE INDEX ix_task_commands_execution ON task_commands (execution_id, command_seq);
 CREATE INDEX ix_task_commands_denied ON task_commands (execution_id, decision)
   WHERE decision IN ('denied','auto_rejected');
+CREATE UNIQUE INDEX ux_task_commands_execution_event
+  ON task_commands (execution_id, client_event_id)
+  WHERE client_event_id <> '';
 ```
 
 - `decision` 新增 `not_executed`：OpenCode 收到 `reject` 后命令没有真正运行，与「跑了但失败」必须区分。
+- 阶段 2-A2-8 的 Worker 上报固定 `working_directory=''`、`approval_id=NULL`、`decision='allowed'`；`command_seq` 由服务端事务内 `MAX(command_seq)+1` 生成。
+- `(execution_id, client_event_id)` 部分唯一索引用于幂等：同 ID 同内容返回已有 `command_seq`，同 ID 不同内容返回 `409 idempotency_conflict`。
 
 ### 2.10 task_artifacts
 
@@ -788,6 +801,8 @@ DROP TABLE task_executions;
 | 8 | `00008_service_tokens.sql` | 远程 MCP 凭据表 |
 | 9 | `00009_projects_root_key.sql` | `root_path_key`、`git_root`、`verified_at` |
 | 10 | `00010_index_tuning.sql` | 部分索引与复合游标索引 |
+
+> 上表是早期规划版本，实际序号以 `database/migrations/` 为准。当前已应用：`00001_init.sql`、`00002_settings_seed.sql`、`00003_worker_identity.sql`、`00004_worker_report_idempotency.sql`。
 
 ### 4.2 关于 `00001_init.sql`
 

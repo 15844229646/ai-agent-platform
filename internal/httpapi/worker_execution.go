@@ -9,19 +9,21 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
 	"github.com/acmpjob/ai-agent-platform/internal/worker"
 )
 
 // Worker 执行相关的错误码。
 const (
-	codeExecutionEnded    = "execution_ended"
-	codeExecutionMismatch = "execution_mismatch"
-	codeNotLeaseHolder    = "not_lease_holder"
-	codeLeaseExpired      = "lease_expired"
-	codeInvalidTransition = "invalid_transition"
-	codeCancelRequested   = "cancel_requested"
-	codeClaimTokenMissing = "invalid_request"
+	codeExecutionEnded      = "execution_ended"
+	codeExecutionMismatch   = "execution_mismatch"
+	codeNotLeaseHolder      = "not_lease_holder"
+	codeLeaseExpired        = "lease_expired"
+	codeInvalidTransition   = "invalid_transition"
+	codeCancelRequested     = "cancel_requested"
+	codeClaimTokenMissing   = "invalid_request"
+	codeIdempotencyConflict = "idempotency_conflict"
 )
 
 const (
@@ -375,6 +377,12 @@ func (server *Server) writeWorkerExecutionError(
 	case errors.Is(err, domain.ErrInvalidTransition):
 		writeError(responseWriter, http.StatusConflict, codeInvalidTransition,
 			"task state transition is not allowed", nil)
+	case errors.Is(err, execution.ErrInvalidReport):
+		writeError(responseWriter, http.StatusBadRequest, codeInvalidRequest,
+			"worker report is invalid", nil)
+	case errors.Is(err, execution.ErrIdempotencyConflict):
+		writeError(responseWriter, http.StatusConflict, codeIdempotencyConflict,
+			"client_event_id conflicts with an existing record", nil)
 	case errors.Is(err, worker.ErrUnauthorized):
 		writeError(responseWriter, http.StatusUnauthorized, codeUnauthorized,
 			"worker authentication required", nil)

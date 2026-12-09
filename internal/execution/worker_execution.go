@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -47,6 +48,48 @@ func (service *Service) verifyWorkerExecution(
 		return nil, fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
 	}
 	return record, nil
+}
+
+// VerifyWorkerExecutionScopeTx 是 Worker 写入过程数据（logs/steps/commands）的
+// 唯一授权入口，必须在调用方提供的 database.WriteTx 内执行。
+//
+// 与只读查询用的 VerifyExecutionScopeTx 的区别：后者只校验
+// project → task → execution 的归属，不校验 Worker、Claim Token、租约与取消状态。
+// 这里在完成 Worker 授权后，再用数据库推导出的 project/task 调用
+// VerifyExecutionScopeTx，确保两套校验针对同一组 ID，且不接受客户端自报。
+//
+// 返回的 scope 是后续写入唯一允许使用的 task_id / execution_id 来源。
+func (service *Service) VerifyWorkerExecutionScopeTx(
+	ctx context.Context, tx *sql.Tx,
+	agentID, executionID, plainClaimToken string,
+) (*ExecutionScope, *Record, error) {
+	if tx == nil {
+		return nil, nil, errors.New("worker execution scope verification requires a transaction")
+	}
+
+	now := service.now().UTC()
+	record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var projectID string
+	var cancelRequested int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT project_id, cancel_requested FROM tasks WHERE id = ?`, record.TaskID).
+		Scan(&projectID, &cancelRequested); err != nil {
+		return nil, nil, fmt.Errorf("load task %s scope: %w", record.TaskID, err)
+	}
+
+	scope, err := service.VerifyExecutionScopeTx(
+		ctx, tx, projectID, record.TaskID, record.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cancelRequested == 1 {
+		return nil, nil, fmt.Errorf("%w: task %s", domain.ErrCancelRequested, record.TaskID)
+	}
+	return scope, record, nil
 }
 
 // WorkerMarkRunning 把该 Worker 持有的轮次从 claimed 推进到 running。
