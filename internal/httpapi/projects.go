@@ -72,6 +72,8 @@ func (server *Server) registerProjectRoutes(router chi.Router) {
 			server.handleListExecutionCommands)
 		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/artifacts",
 			server.handleListExecutionArtifacts)
+		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/artifacts/{artifactID}/download",
+			server.handleDownloadExecutionArtifact)
 		router.Post("/{projectID}/tasks/{taskID}/executions/{executionID}/approvals",
 			server.handleCreateApproval)
 		router.Get("/{projectID}/tasks/{taskID}/executions/{executionID}/approvals",

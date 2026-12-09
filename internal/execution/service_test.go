@@ -44,10 +44,11 @@ func (publisher *recordingPublisher) snapshot() []string {
 
 // testEnv 是一套完整的测试环境。
 type testEnv struct {
-	db        *sql.DB
-	service   *execution.Service
-	publisher *recordingPublisher
-	projectID string
+	db           *sql.DB
+	service      *execution.Service
+	publisher    *recordingPublisher
+	projectID    string
+	artifactsDir string
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -64,9 +65,15 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 
 	publisher := &recordingPublisher{}
-	service := execution.NewService(db, execution.Config{LeaseSeconds: 300}, publisher)
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts")
+	service := execution.NewService(db, execution.Config{
+		LeaseSeconds: 300,
+		ArtifactsDir: artifactsDir,
+	}, publisher)
 
-	env := &testEnv{db: db, service: service, publisher: publisher}
+	env := &testEnv{
+		db: db, service: service, publisher: publisher, artifactsDir: artifactsDir,
+	}
 
 	// 建一个项目与一个 Agent，供领取使用
 	env.projectID = "project-1"

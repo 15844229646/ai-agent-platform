@@ -119,6 +119,8 @@ func New(
 				server.handleWorkerUpsertStep)
 			router.With(server.workerAuth).Post("/executions/{executionID}/commands",
 				server.handleWorkerReportCommand)
+			router.With(server.workerAuth).Post("/executions/{executionID}/artifacts",
+				server.handleWorkerUploadArtifact)
 			router.HandleFunc("/*", notImplemented("worker endpoints"))
 		})
 		router.Route("/dashboard", func(router chi.Router) {

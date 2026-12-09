@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -173,4 +174,49 @@ func (cfg *Config) EnsureDataDir() error {
 		return fmt.Errorf("create artifacts dir %s: %w", artifactsDir, err)
 	}
 	return nil
+}
+
+// ArtifactsDir 返回 Hub 管理 Artifact 的根目录。
+func (cfg *Config) ArtifactsDir() string {
+	return filepath.Join(cfg.DataDir, "artifacts")
+}
+
+// ValidateArtifactsLocation 确保 Artifact 根目录不与任何 allowed_roots 重叠。
+//
+// 双向检查：Artifacts 位于项目根内会污染工作区；项目根位于 Artifacts 内
+// 会让「清理孤儿文件」有机会碰触项目文件。两者都拒绝启动。
+func (cfg *Config) ValidateArtifactsLocation() error {
+	artifactsDir := cfg.ArtifactsDir()
+	for _, rootPath := range cfg.AllowedRoots {
+		if pathsOverlap(rootPath, artifactsDir) {
+			return fmt.Errorf(
+				"artifacts dir %s overlaps allowed root %s; "+
+					"move data_dir outside allowed_roots", artifactsDir, rootPath)
+		}
+	}
+	return nil
+}
+
+// pathsOverlap 判断两个绝对路径是否相等或互为父子目录。
+func pathsOverlap(left, right string) bool {
+	return pathContains(left, right) || pathContains(right, left)
+}
+
+func pathContains(parentPath, childPath string) bool {
+	parent := filepath.Clean(parentPath)
+	child := filepath.Clean(childPath)
+	if runtime.GOOS == "windows" {
+		// Windows 路径大小写不敏感；filepath.Rel 本身按元素比较，需先统一大小写。
+		parent = strings.ToLower(parent)
+		child = strings.ToLower(child)
+	}
+	relativePath, err := filepath.Rel(parent, child)
+	if err != nil || filepath.IsAbs(relativePath) {
+		return false
+	}
+	if relativePath == "." {
+		return true
+	}
+	return relativePath != ".." &&
+		!strings.HasPrefix(relativePath, ".."+string(filepath.Separator))
 }

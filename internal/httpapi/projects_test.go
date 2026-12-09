@@ -27,11 +27,12 @@ import (
 
 // apiEnv 是一套完整的 HTTP 测试环境：真实 SQLite + 真实迁移 + 真实路由。
 type apiEnv struct {
-	handler     http.Handler
-	db          *sql.DB
-	projects    *project.Service
-	execution   *execution.Service
-	allowedRoot string
+	handler      http.Handler
+	db           *sql.DB
+	projects     *project.Service
+	execution    *execution.Service
+	allowedRoot  string
+	artifactsDir string
 }
 
 func newAPIEnv(t *testing.T) *apiEnv {
@@ -62,7 +63,11 @@ func newAPIEnv(t *testing.T) *apiEnv {
 
 	bus := event.NewBus(32)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	executionService := execution.NewService(db, execution.Config{LeaseSeconds: 300}, nil)
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts")
+	executionService := execution.NewService(db, execution.Config{
+		LeaseSeconds: 300,
+		ArtifactsDir: artifactsDir,
+	}, nil)
 	workerService := worker.NewService(db)
 	handler := httpapi.New(db, bus, logger, httpapi.ServerInfo{
 		Version:      "test",
@@ -72,11 +77,12 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	}, pathChecker, hostGuard, projectService, executionService, workerService)
 
 	return &apiEnv{
-		handler:     handler,
-		db:          db,
-		projects:    projectService,
-		execution:   executionService,
-		allowedRoot: allowedRoot,
+		handler:      handler,
+		db:           db,
+		projects:     projectService,
+		execution:    executionService,
+		allowedRoot:  allowedRoot,
+		artifactsDir: artifactsDir,
 	}
 }
 

@@ -117,7 +117,7 @@ func TestListExecutionArtifactsHTTP(t *testing.T) {
 	body := recorder.Body.String()
 	forbiddenKeys := []string{
 		`"task_id"`, `"file_path"`, `"content"`, `"error_message"`,
-		`"upload_started_at"`, `"sha256"`, `"stored_sha256"`,
+		`"upload_started_at"`, `"stored_sha256"`,
 		`"metadata"`, `"metadata_json"`,
 	}
 	for _, key := range forbiddenKeys {
@@ -130,7 +130,6 @@ func TestListExecutionArtifactsHTTP(t *testing.T) {
 		"secret content",
 		"internal error",
 		"client-declared-sha",
-		"hub-stored-sha",
 		"sk-abcdefghijklmnopqrstuvwxyz123456",
 		"artifact-uploading",
 		"artifact-failed",
@@ -139,6 +138,13 @@ func TestListExecutionArtifactsHTTP(t *testing.T) {
 		if strings.Contains(body, value) {
 			t.Errorf("response leaked %q: %s", value, body)
 		}
+	}
+	// 阶段 2-A9 起列表返回可信的 Hub 实算 Hash 与稳定下载路径。
+	if !strings.Contains(body, `"sha256":"hub-stored-sha"`) {
+		t.Errorf("response missing trusted sha256: %s", body)
+	}
+	if !strings.Contains(body, `"download_url":"/api/v1/projects/`) {
+		t.Errorf("response missing download_url: %s", body)
 	}
 }
 

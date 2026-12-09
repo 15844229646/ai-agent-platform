@@ -569,16 +569,19 @@ CREATE INDEX ix_task_artifacts_uploading ON task_artifacts (upload_started_at)
 
 ```text
 Hub（只操作自己的 data/artifacts/，永不碰项目目录）：
-  data/artifacts/<execution_id>/<artifact_id>.<ext>.tmp   ← 写入中
-  data/artifacts/<execution_id>/<artifact_id>.<ext>       ← rename 后
+  data/artifacts/<execution_id>/<artifact_id>.<随机>.<tmp>   ← 写入中
+  data/artifacts/<execution_id>/<artifact_id>.bin            ← rename 后
 
 步骤（顺序不可变）：
-  1. INSERT ... status='uploading'（事务 1，短事务，只写元数据）
-  2. 流式写 .tmp 文件 + 边写边算 SHA-256
-  3. fsync 文件
-  4. os.Rename(.tmp → 最终路径)          ← 原子
-  5. UPDATE ... status='ready', stored_sha256=..., ready_at=...（事务 2）
+  1. INSERT ... status='uploading', size_bytes=声明值（事务 1，短事务，只写元数据）
+  2. 流式写 .tmp 文件 + 边写边算 SHA-256 与实际字节数
+  3. 校验实际大小/哈希与声明值一致
+  4. fsync 文件
+  5. os.Rename(.tmp → 最终路径)          ← 同目录原子
+  6. 再次授权后 UPDATE ... status='ready', stored_sha256=..., size_bytes=实际值,
+     ready_at=...（事务 2）
   失败时：DELETE .tmp → UPDATE status='failed', error_message=...
+          若事务 2 失败，删除已 Rename 的最终文件，记录停在 uploading
 ```
 
 **关键点**：
@@ -589,46 +592,68 @@ Hub（只操作自己的 data/artifacts/，永不碰项目目录）：
 
 #### 崩溃恢复与清理
 
-Hub 启动时与每 `lease_sweep_interval_seconds` 顺带执行一次：
+阶段 2-A2-9 的实现：Hub **启动时执行一次**，不引入常驻后台 goroutine；上传失败路径即时清理自己的临时文件。
 
 ```sql
--- 1) 超过 upload_timeout_seconds 仍是 uploading 的记录 → 标记 failed
+-- 1) 超过 5 分钟仍是 uploading 的记录 → 标记 failed（不自动 ready，不清空 size_bytes）
 UPDATE task_artifacts
    SET status = 'failed',
-       error_message = 'upload_interrupted',
-       size_bytes = 0
+       error_message = 'upload_interrupted'
  WHERE status = 'uploading'
-   AND upload_started_at < :now_minus_timeout;
+   AND upload_started_at < :now_minus_5m;
 
--- 2) 清理这些记录的残留文件（按 file_path 或 <execution_id>/<artifact_id>.* 前缀）
+-- 2) ready 但磁盘文件缺失 → failed，保留记录
+UPDATE task_artifacts
+   SET status = 'failed',
+       error_message = 'file_missing'
+ WHERE id = :id AND status = 'ready';
 ```
+
+文件侧：删除超过 5 分钟的 `*.tmp`；删除超过 5 分钟、且没有被任何 `ready` 行引用的最终文件。清理不跟随 symlink，可重复执行。
+
 
 清理规则：
 
 | 情形 | 处理 |
 |---|---|
-| 记录 `failed` 且存在 `.tmp` | 删除 `.tmp` |
-| 记录 `failed` 且存在最终文件 | 删除最终文件（它是孤儿：库内不可读） |
-| 记录 `uploading` 且文件已就位 | 超时后转 `failed`，再按上一条删文件 |
-| 文件存在但库里完全没有记录 | 启动扫描 `data/artifacts/**`，比对数据库，删除无主文件并记审计 |
+| 记录 `uploading` 超过 5 分钟 | 转 `failed`（`upload_interrupted`） |
+| 记录 `ready` 但文件缺失 | 转 `failed`（`file_missing`），保留记录 |
+| 超过 5 分钟的 `*.tmp` | 删除 |
+| 超过 5 分钟且无 ready 行引用的最终文件 | 删除 |
+| 文件存在但库里完全没有记录 | 启动清理时删除，不写审计（本阶段过程数据不写审计） |
 
 **不做「自动把 uploading 改成 ready」**：那等于在不知道内容是否完整的情况下宣布成功。宁可让用户重传。
+
+#### 阶段 2-A2-9 的容量限制
+
+| 限制 | 值 | 超限 |
+|---|---|---|
+| 单文件 | 16 MiB | 413 `payload_too_large` |
+| 单 execution 数量 | 20 | 413 `payload_too_large` |
+| 单 execution 总容量 | 64 MiB | 413 `payload_too_large` |
+| 全库 Artifact 总容量 | 2 GiB | 413 `payload_too_large` |
+| multipart 请求体 | 20 MiB | 400/413 |
+| metadata JSON | 16 KiB | 400 `invalid_request` |
+
+数量与容量统计包含 `uploading` 预留（`size_bytes` 在事务 #1 写入声明值），因此并发上传无法绕过限额。
 
 #### 与 API 契约的对应
 
 | 数据库状态 | API 行为 |
 |---|---|
 | 首次上传 → `uploading` → `ready` | `200 {artifact_id, status:"ready", duplicate:false}` |
-| 同 id 同 sha256，已 `ready` | `200 {..., duplicate:true}`，不写盘 |
-| 同 id 不同 sha256，已 `ready` | `409 conflict` |
-| 同 id，之前 `failed` | 允许重试：重置为 `uploading` 重新走流程 |
-| `GET .../content` 遇到 `uploading`/`failed` | `404 not_found`（不区分，避免暴露内部状态） |
-| `GET .../content` 遇到 `ready` | `200`，支持 `Range` |
+| 同 id 同 sha256/大小，已 `ready` | `200 {..., duplicate:true}`，不写盘 |
+| 同 id 不同 sha256/大小，已 `ready` | `409 conflict`（`reason=checksum_mismatch`） |
+| 同 id 正在 `uploading` 且未超时 | `409 conflict`（`reason=upload_in_progress`） |
+| 同 id，之前 `failed` 或超时 `uploading` | 允许重试：重置为 `uploading` 重新走流程 |
+| `GET .../download` 遇到 `uploading`/`failed` | `404 artifact_not_found`（不区分，避免暴露内部状态） |
+| `GET .../download` 遇到 `ready` | `200`，支持 `Range` |
 
 字段级契约见 `api-design.md` 4.12。
 
 - 主键由 Worker 生成并随上传提交：这是上传幂等的天然实现（重复上传同一 `id` 直接返回已有记录）。
 - 同一 `artifact_type` 在一轮内允许多条（例如多次测试），取最新一条用 `created_at DESC`。
+- 本阶段表结构未变，**没有新增 Migration**。
 ### 2.11 task_approvals
 
 ```sql

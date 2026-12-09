@@ -108,3 +108,42 @@ func TestRejectsOutOfRangeSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateArtifactsLocation(t *testing.T) {
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatalf("mkdir allowed root: %v", err)
+	}
+
+	separate := Config{DataDir: filepath.Join(base, "data"), AllowedRoots: []string{allowedRoot}}
+	if err := separate.ValidateArtifactsLocation(); err != nil {
+		t.Fatalf("separate dirs rejected: %v", err)
+	}
+
+	insideRoot := Config{
+		DataDir:      filepath.Join(allowedRoot, "data"),
+		AllowedRoots: []string{allowedRoot},
+	}
+	if err := insideRoot.ValidateArtifactsLocation(); err == nil {
+		t.Fatal("artifacts inside allowed root must be rejected")
+	}
+
+	rootInsideArtifacts := Config{
+		DataDir:      filepath.Join(base, "data2"),
+		AllowedRoots: []string{filepath.Join(base, "data2", "artifacts", "project")},
+	}
+	if err := rootInsideArtifacts.ValidateArtifactsLocation(); err == nil {
+		t.Fatal("allowed root inside artifacts must be rejected")
+	}
+
+	if runtime.GOOS == "windows" {
+		caseOnly := Config{
+			DataDir:      filepath.Join(base, "data3"),
+			AllowedRoots: []string{strings.ToUpper(filepath.Join(base, "data3", "artifacts"))},
+		}
+		if err := caseOnly.ValidateArtifactsLocation(); err == nil {
+			t.Fatal("case-insensitive overlap must be rejected on Windows")
+		}
+	}
+}

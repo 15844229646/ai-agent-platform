@@ -21,19 +21,21 @@ const (
 // ArtifactRecord 是 task_artifacts 中可公开的元数据子集。
 //
 // 刻意不包含 file_path / content / error_message / upload_started_at /
-// task_id / sha256 / stored_sha256 / metadata_json：
+// task_id / sha256 / metadata_json：
 //   - file_path 是内部存储布局，即使相对路径也不对外；
 //   - content 是文件内容，不属于元数据；
 //   - error_message / upload_started_at 是上传过程的内部信息；
 //   - sha256 是客户端声明值，不能冒充服务端校验结果；
-//   - stored_sha256 需要 Hub 写入侧的真实计算才能证明可信，当前尚无写入路径；
 //   - metadata_json 尚无受约束的 Schema，不能直接透传。
+//
+// StoredSHA256 是 Hub 实测值，只有 ready 记录才有；对外可作为可信 Hash。
 type ArtifactRecord struct {
 	ID           string
 	ExecutionID  string
 	ArtifactType string
 	Status       string
-	SizeBytes    int
+	SizeBytes    int64
+	StoredSHA256 string
 	ReadyAt      *time.Time
 	CreatedAt    time.Time
 }
@@ -70,7 +72,8 @@ func (store *artifactStore) ListReadyByExecution(
 	}
 
 	rows, err := store.executor.QueryContext(ctx, `
-		SELECT id, execution_id, artifact_type, status, size_bytes, ready_at, created_at
+		SELECT id, execution_id, artifact_type, status, size_bytes, stored_sha256,
+		       ready_at, created_at
 		  FROM task_artifacts
 		 WHERE execution_id = ? AND status = 'ready'
 		 ORDER BY created_at DESC, id DESC
@@ -87,7 +90,8 @@ func (store *artifactStore) ListReadyByExecution(
 		var createdAt string
 		if err := rows.Scan(
 			&record.ID, &record.ExecutionID, &record.ArtifactType,
-			&record.Status, &record.SizeBytes, &readyAt, &createdAt,
+			&record.Status, &record.SizeBytes, &record.StoredSHA256,
+			&readyAt, &createdAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan artifact row: %w", err)
 		}

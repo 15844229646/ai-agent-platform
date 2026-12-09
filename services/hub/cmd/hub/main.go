@@ -55,6 +55,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	if err := appConfig.ValidateArtifactsLocation(); err != nil {
+		return err
+	}
 	if err := appConfig.EnsureDataDir(); err != nil {
 		return err
 	}
@@ -120,7 +123,25 @@ func run() error {
 	// 任务创建与领取共用同一个执行服务（租约、Token、状态机都在这里）。
 	taskService := execution.NewService(db, execution.Config{
 		LeaseSeconds: appConfig.LeaseSeconds,
+		ArtifactsDir: appConfig.ArtifactsDir(),
 	}, busPublisher{bus: bus})
+
+	// 启动时修复中断的上传并清理超时临时/孤儿文件；失败只记录，不阻塞服务。
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	cleanupResult, cleanupErr := taskService.CleanupArtifacts(cleanupCtx)
+	cleanupCancel()
+	if cleanupErr != nil {
+		logger.Warn("artifact cleanup failed", "error", cleanupErr)
+	} else if cleanupResult != nil &&
+		(cleanupResult.StaleUploads > 0 || cleanupResult.RemovedTemps > 0 ||
+			cleanupResult.RemovedOrphans > 0 || cleanupResult.MissingFiles > 0) {
+		logger.Info("artifact cleanup completed",
+			"stale_uploads", cleanupResult.StaleUploads,
+			"removed_temps", cleanupResult.RemovedTemps,
+			"removed_orphans", cleanupResult.RemovedOrphans,
+			"missing_files", cleanupResult.MissingFiles,
+		)
+	}
 
 	// Worker 身份复用 agents 表；服务负责配对、认证与生命周期。
 	workerService := worker.NewService(db)

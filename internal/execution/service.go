@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -28,6 +29,9 @@ type Publisher interface {
 type Config struct {
 	// LeaseSeconds 是租约时长。心跳间隔必须显著小于它。
 	LeaseSeconds int
+	// ArtifactsDir 是 Hub 管理 Artifact 文件的根目录，必须由配置决定。
+	// 为空时 Artifact 上传/下载接口返回 service_unavailable。
+	ArtifactsDir string
 }
 
 // Service 提供 execution 的领域操作。
@@ -49,6 +53,12 @@ type Service struct {
 func NewService(db *sql.DB, config Config, publisher Publisher) *Service {
 	if config.LeaseSeconds <= 0 {
 		config.LeaseSeconds = 300
+	}
+	if config.ArtifactsDir != "" {
+		// 启动时固化绝对路径，避免运行中 CWD 变化导致同一配置指向不同目录。
+		if absolutePath, err := filepath.Abs(config.ArtifactsDir); err == nil {
+			config.ArtifactsDir = filepath.Clean(absolutePath)
+		}
 	}
 	if publisher == nil {
 		publisher = noopPublisher{}

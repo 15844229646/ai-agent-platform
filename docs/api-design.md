@@ -99,6 +99,7 @@ Go 常量 `2006-01-02T15:04:05.000Z07:00`。接收方兼容无毫秒形式，输
 | 404 | `project_not_found` | **项目接口**：项目不存在（含非法 ID） |
 | 404 | `task_not_found` | **任务接口**：任务不存在，或不属于 URL 中指定的项目 |
 | 404 | `execution_not_found` | **执行资源接口（A2-5-2 起）**：执行轮次不存在，或不属于 URL 中指定的任务 |
+| 404 | `artifact_not_found` | **Artifact 下载**：产物不存在、非 ready、归属不符或文件缺失 |
 | 404 | `approval_not_found` | **审批接口**：审批不存在，或不属于指定执行轮次 |
 | 409 | `approval_already_decided` | 审批已进入终态，不能再次决策 |
 | 409 | `approval_expired` | 审批已过期 |
@@ -831,7 +832,7 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/command
 - 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含命令或输出内容。
 - 只读：不写入、不更新状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
 
-### 3.2.4 执行产物元数据（已实现，阶段 2-A2-5-5）
+### 3.2.4 执行产物元数据（已实现，阶段 2-A2-5-5；A2-9 扩展 Hash 与下载地址）
 
 ```http
 GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/artifacts?limit=50&offset=0
@@ -853,6 +854,8 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/artifac
       "artifact_type": "git_diff",
       "status": "ready",
       "size_bytes": 1024,
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "download_url": "/api/v1/projects/0193.../tasks/0193.../executions/0193.../artifacts/0193.../download",
       "ready_at": "2026-12-09T04:00:05.000Z",
       "created_at": "2026-12-09T04:00:00.000Z"
     }
@@ -865,10 +868,11 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/artifac
 
 - 排序固定 `created_at DESC, id DESC`；`total` 与列表使用完全相同的过滤条件。
 - **只查询 `status='ready'`**：`uploading` / `failed` 既不返回，也不计入 total；过滤在 SQL 中完成，不依赖 Handler 二次筛选。
-- **不返回**：`task_id`（冗余）、`file_path`（内部存储布局）、`content`（文件内容）、`error_message`、`upload_started_at`（上传内部信息）、`sha256`（客户端声明值，不能冒充服务端校验结果）。
-- **`stored_sha256` 暂不返回**：当前仓库尚无 Artifact 写入路径，无法证明该列由 Hub 对最终存储内容计算；在写入逻辑落地并验证前，不对外宣称「已验证哈希」。
+- **不返回**：`task_id`（冗余）、`file_path`（内部存储布局）、`content`（文件内容）、`error_message`、`upload_started_at`、客户端声明的 `sha256`。
+- **`sha256` 是 Hub 实算值**（数据库 `stored_sha256`），只对 `ready` 记录返回，可作为完整性证明。
+- `download_url` 是稳定的控制台下载路径，对同一资源固定；不包含任何磁盘路径。
 - **`metadata_json` 暂不返回**：尚无受约束的写入 Schema，不能把任意 JSON 直接透传；后续定义白名单字段后再开放。
-- 本接口**不提供文件下载**；下载、路径包含校验与内容读取属于后续阶段。
+- 文件下载见 [4.12 产物上报与下载](#412-产物上报与下载阶段-2-a2-9-已实现)。
 - 归属链 `project → task → execution` 的三级校验、列表与 `total` 查询在**同一个 `database.ReadTx`** 内完成；查询只按 `execution_id` 过滤并使用校验后的 ID。
 - 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含产物信息。
 - 只读：不写入、不修改上传状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
@@ -1384,143 +1388,85 @@ POST /api/v1/worker/tasks/{id}/release
 
 **结束 execution 必须同时取消该轮的 pending 审批**：否则会留下「execution 已结束但审批还等人点」的僵尸记录，用户点了批准还得不到任何效果。
 
-### 4.12 产物上报
+### 4.12 产物上报与下载（阶段 2-A2-9 已实现）
 
-**小产物（inline）**
-
-```http
-POST /api/v1/worker/tasks/{id}/artifacts
-{
-  "execution_id": "...",
-  "claim_token": "...",
-  "artifacts": [
-    {
-      "artifact_id": "01937...",          // 客户端生成 UUIDv7，幂等键
-      "artifact_type": "changed_files",
-      "content": "src/main.ts\nREADME.md",
-      "metadata": { "count": 2 }
-    }
-  ]
-}
-```
-
-**大产物（multipart）**
+**上传（multipart，流式）**
 
 ```http
-POST /api/v1/worker/tasks/{id}/artifacts/upload
+POST /api/v1/worker/executions/{executionID}/artifacts
+Authorization: Bearer agent_...
+X-Execution-Claim-Token: ct_...
 Content-Type: multipart/form-data
 
-execution_id   text
-claim_token    text
-artifact_id    text        # 客户端生成 UUIDv7
-artifact_type  text
-metadata       text        # JSON 字符串
-file           binary
+artifact_id    text      # Worker 生成的小写 UUIDv7，作为幂等键
+artifact_type  text      # git_diff / changed_files / test_result / final_report /
+                         # git_status / head_commit / cancelled_snapshot
+sha256         text      # 64 位十六进制（大小写均可），Worker 声明的值
+size_bytes     text      # 十进制字节数，Worker 声明的值
+metadata       text      # 可选，JSON 对象，≤ 16 KiB，默认 {}
+file           binary    # 必须存在且是最后一个 part
 ```
 
-响应（两种方式相同）：
+- 所有字段必须出现在 `file` 之前；`file` 之后的内容不会被读取。
+- 请求体上限 20 MiB，单文件上限 16 MiB。
+- Hub 以流式方式写临时文件，同时计算 SHA-256 与真实字节数；声明的 `size_bytes` / `sha256` 必须与实算值完全一致。
+- 成功后 `stored_sha256` 与 `size_bytes` 以 Hub 实算结果为准；明文/临时文件路径不返回。
+- 响应：
 
 ```json
 {
-  "artifact_id": "01937...",
+  "artifact_id": "0193...",
+  "execution_id": "0193...",
   "artifact_type": "git_diff",
   "status": "ready",
-  "size_bytes": 10485760,
-  "sha256": "...",
-  "stored_sha256": "...",
-  "file_path": "019372a1.../git_diff.bin",
-  "duplicate": false
+  "size_bytes": 1024,
+  "sha256": "<Hub 实算值>",
+  "duplicate": false,
+  "ready_at": "2026-12-09T08:00:05.000Z",
+  "created_at": "2026-12-09T08:00:00.000Z"
 }
 ```
 
-#### 上传状态机
+- 幂等：同 execution 同 `artifact_id` 且已 `ready`、Hash/大小一致 → `200 duplicate=true`，不写盘；不一致 → `409 conflict`（`reason=checksum_mismatch`）。
+- 同 execution 的 `artifact_id` 正在上传（未超过 5 分钟）→ `409 conflict`（`reason=upload_in_progress`）；超时后允许重试。
+- 已 `failed` 的记录允许用同 id 重试；同 id 属于其他 execution → `409 conflict`。
+- 上限：单 execution 20 个 / 64 MiB，全局 2 GiB；`uploading` 记录的声明容量计入预留。
 
-产物是**跨文件系统与数据库**的两阶段操作，必须有显式状态。数据库侧见 `database-design.md` 2.10。
-
-| 状态 | 含义 | 可读 |
-|---|---|---|
-| `uploading` | 记录已建，临时文件可能正在写 | ❌ |
-| `ready` | 文件已原子落位，SHA-256 校验通过 | ✅ |
-| `failed` | 校验失败 / 超时中断，`error_message` 有原因 | ❌ |
-
-**只有 `ready` 可读**。`GET .../content` 遇到 `uploading`/`failed` 一律返回 `404 not_found`（不区分，防止探测内部状态）。
-
-#### 幂等与冲突
-
-| 情形 | 响应 |
-|---|---|
-| `artifact_id` 不存在 | 走完整上传流程 → `200 {status:"ready", duplicate:false}` |
-| 已存在且 `status='ready'`，`sha256` 相同 | `200 {status:"ready", duplicate:true}`，**不写盘** |
-| 已存在且 `status='ready'`，`sha256` 不同 | `409 conflict`（同 id 不同内容是客户端 bug，必须暴露） |
-| 已存在且 `status='failed'` | **允许重试**：重置为 `uploading`，重写文件 → 成功则 `ready` |
-| 已存在且 `status='uploading'`（另一请求正在传） | `409 conflict` + `details.reason="upload_in_progress"`（避免两个请求写同一路径） |
-| `stored_sha256 != sha256`（Hub 实算与客户端声明不符） | `409 conflict` + `details.reason="checksum_mismatch"`，记录转 `failed` |
-
-#### 服务端写盘规则（Hub 只操作自己的 `data/artifacts/`）
-
-顺序**不可交换**，且文件 IO 必须在数据库事务**之外**：
-
-```text
-1. 校验租约（同 4.4 的 1–5 步：execution 存在、匹配、active、token、未过期）
-2. 校验 metadata 是合法 JSON 且 ≤ 16KB → 否则 422
-3. 事务 1（短）：INSERT ... status='uploading'，写 upload_started_at
-   · 若已存在同 id：按上面的幂等表分支处理，必要时 UPDATE 回 'uploading'
-4. 生成服务端文件名：<execution_id>/<artifact_id>.<ext>
-   · execution_id 与 artifact_id 都是服务端校验过格式的 UUIDv7，不含路径分隔符
-   · 扩展名由服务端按 artifact_type 决定（git_diff → .diff，test_result → .log）
-     **绝不采用客户端提供的文件名或扩展名**
-5. 流式写入 <最终路径>.tmp（同目录），边写边累加 SHA-256
-6. fsync 文件句柄
-7. os.Rename(.tmp → 最终路径)          ← 原子
-8. 事务 2（短）：UPDATE ... status='ready', stored_sha256=..., size_bytes=..., ready_at=...
-```
-
-失败处理：
-
-```text
-任一步失败 →
-  删除 .tmp（若存在）
-  事务 3（短）：UPDATE ... status='failed', error_message=<原因>
-  返回对应错误码
-```
-
-**为什么 IO 在事务外**：SQLite 单写者 + `busy_timeout(5000)`，把 fsync（可能几十毫秒到数秒）放进事务会让所有其他写操作排队等锁，超过 5 秒就 `SQLITE_BUSY`。
-
-**为什么 `.tmp` 必须与目标同目录**：`os.Rename` 只在同一文件系统内原子。跨盘移动是「复制 + 删除」，中途崩溃会留下半个文件。
-
-#### 崩溃恢复
-
-Hub 启动时与每次 sweep 顺带执行：
-
-```text
-1. 超过 upload_timeout_seconds（默认 300s）仍是 uploading 的记录 → status='failed', error_message='upload_interrupted'
-2. 清理这些记录的 .tmp 与孤儿最终文件
-3. 扫描 data/artifacts/** 与数据库比对，删除无主文件并记审计
-```
-
-**不会**把 `uploading` 自动转成 `ready`——在不知道内容是否完整时宣称成功是更坏的选择。
-
-**容量限制**（防止单个 Worker 打爆磁盘）：
-
-| 限制 | 值 | 超限 |
-|---|---|---|
-| 单条 inline `content` | 256KB | 413 |
-| 单文件上传 | 16MB | 413 |
-| 单 execution 累计 | 64MB | 413 |
-| 全局 `data/artifacts` 总量 | 2GB（可配） | 503 + 提示清理 |
-
-累计计数在事务内递增（只更新数字，不涉及 IO），防止并发上传绕过限制。
-
-**下载**
+**下载（控制台）**
 
 ```http
-GET /api/v1/tasks/{id}/artifacts/{artifactId}/content
+GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/artifacts/{artifactID}/download
 ```
 
-- 校验：调用方为控制台（Host/Origin 已过）或持有该任务的有效 Worker Token。
-- 响应：`Content-Type` 按类型（`text/plain; charset=utf-8` 或 `application/octet-stream`），`Content-Disposition: attachment; filename="<artifact_type>.txt"`。
-- 支持 `Range`（`Accept-Ranges: bytes`），实现用 `http.ServeContent`。
-- **不提供**「按客户端任意路径读取」的能力：路径由服务端从数据库取出，永不来自请求参数。
+- 只允许 `ready`；`uploading` / `failed` / 不存在 / 文件缺失统一 `404 artifact_not_found`。
+- 归属校验 `project → task → execution → artifact` 与元数据读取在**同一个 `database.ReadTx`** 内完成；Path 从数据库相对路径拼接并对 artifacts 根做词法与 symlink/junction 包含校验。
+- 流式响应（`http.ServeContent`，支持 `Range`）；`Content-Type` 按 `artifact_type` 映射，`Content-Disposition: attachment; filename="artifact-<id>.bin"`，`X-Content-Type-Options: nosniff`。
+- 不返回、不记录磁盘绝对路径；文件名完全由服务端生成。
+
+**存储布局（Hub 私有）**
+
+```text
+<data_dir>/artifacts/<executionID>/<artifactID>.bin
+```
+
+- 启动时校验 artifacts 根不在任何 `allowed_roots` 内，冲突则拒绝启动。
+- 上传先写同目录 `.tmp`，校验通过后原子 Rename；文件 IO 在数据库事务之外。
+- 启动清理：超时 `uploading` → `failed`；删除超时临时文件与无主文件；`ready` 但文件缺失 → `failed`（保留记录）。不会把 `uploading` 自动恢复为 `ready`，也不会删除正常的 `ready` 文件。
+
+**错误码**
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `invalid_request` | 字段缺失/非法、metadata 非对象、artifact_id 非 UUIDv7 |
+| 401 | `unauthorized` | Worker Token 缺失/无效/禁用/撤销 |
+| 404 | `execution_not_found` | 上传时 execution 不属于该 Worker 或不存在 |
+| 404 | `artifact_not_found` | 下载时 artifact 不可见（不存在/非 ready/文件缺失/归属不符） |
+| 409 | `not_lease_holder` | Claim Token 不匹配 |
+| 409 | `execution_ended` / `lease_expired` / `cancel_requested` | 生命周期已失效 |
+| 409 | `conflict` | `reason` = `checksum_mismatch` / `upload_in_progress` / `artifact_conflict` |
+| 413 | `payload_too_large` | 单文件或限额超限 |
+| 503 | `service_unavailable` | 未配置 artifacts 目录 |
+
 
 ### 4.13 Git 概览上报
 

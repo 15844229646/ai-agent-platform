@@ -3,6 +3,7 @@ package httpapi
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -22,18 +23,22 @@ type artifactResponse struct {
 	ExecutionID  string  `json:"execution_id"`
 	ArtifactType string  `json:"artifact_type"`
 	Status       string  `json:"status"`
-	SizeBytes    int     `json:"size_bytes"`
+	SizeBytes    int64   `json:"size_bytes"`
+	SHA256       string  `json:"sha256"`
+	DownloadURL  string  `json:"download_url"`
 	ReadyAt      *string `json:"ready_at"`
 	CreatedAt    string  `json:"created_at"`
 }
 
-func newArtifactResponse(record execution.ArtifactRecord) artifactResponse {
+func newArtifactResponse(record execution.ArtifactRecord, downloadURL string) artifactResponse {
 	return artifactResponse{
 		ID:           record.ID,
 		ExecutionID:  record.ExecutionID,
 		ArtifactType: record.ArtifactType,
 		Status:       record.Status,
 		SizeBytes:    record.SizeBytes,
+		SHA256:       record.StoredSHA256,
+		DownloadURL:  downloadURL,
 		ReadyAt:      formatNullableTime(record.ReadyAt),
 		CreatedAt:    domain.FormatTime(record.CreatedAt),
 	}
@@ -112,8 +117,15 @@ func (server *Server) handleListExecutionArtifacts(
 	}
 
 	items := make([]artifactResponse, 0, len(result.Items))
+	projectID := chi.URLParam(request, "projectID")
+	taskID := chi.URLParam(request, "taskID")
+	executionID := chi.URLParam(request, "executionID")
 	for _, record := range result.Items {
-		items = append(items, newArtifactResponse(record))
+		downloadURL := fmt.Sprintf(
+			"/api/v1/projects/%s/tasks/%s/executions/%s/artifacts/%s/download",
+			url.PathEscape(projectID), url.PathEscape(taskID),
+			url.PathEscape(executionID), url.PathEscape(record.ID))
+		items = append(items, newArtifactResponse(record, downloadURL))
 	}
 	writeJSON(responseWriter, http.StatusOK, artifactListResponse{
 		Items:  items,
