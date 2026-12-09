@@ -528,6 +528,7 @@ GET   /api/v1/projects/{id}/tasks/{taskID}                ✅ 已实现（2-A2-4
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/steps  ✅ 已实现（2-A2-5-2）
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/logs   ✅ 已实现（2-A2-5-3）
 GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/commands ✅ 已实现（2-A2-5-4）
+GET   /api/v1/projects/{id}/tasks/{taskID}/executions/{executionID}/artifacts ✅ 已实现（2-A2-5-5，仅元数据）
 GET   /api/v1/tasks/{id}
 GET   /api/v1/tasks/{id}/executions                     所有执行轮次
 GET   /api/v1/tasks/{id}/executions/{executionId}       单个轮次详情
@@ -543,7 +544,7 @@ GET   /api/v1/tasks/{id}/approvals?execution_id=
 POST  /api/v1/tasks/{id}/approvals/{approvalId}/decide
 ```
 
-> 除项目下的创建 / 列表 / 详情与执行步骤、日志、命令查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
+> 除项目下的创建 / 列表 / 详情与执行步骤、日志、命令、产物元数据查询外，本节其余端点尚未实现：`/api/v1/tasks/*` 当前仍返回 501 占位。
 
 ### 3.1 创建（已实现，阶段 2-A2-3）
 
@@ -809,6 +810,48 @@ GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/command
 - 归属链 `project → task → execution` 的三级校验、列表与 `total` 查询在**同一个 `database.ReadTx`** 内完成；查询只按 `execution_id` 过滤。
 - 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含命令或输出内容。
 - 只读：不写入、不更新状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
+
+### 3.2.4 执行产物元数据（已实现，阶段 2-A2-5-5）
+
+```http
+GET /api/v1/projects/{projectID}/tasks/{taskID}/executions/{executionID}/artifacts?limit=50&offset=0
+```
+
+| 参数 | 规则 |
+|---|---|
+| `limit` | 缺省 50；正整数；上限 200（超过按 200） |
+| `offset` | 缺省 0；负数归一为 0；非整数 → 400 |
+
+响应：
+
+```json
+{
+  "items": [
+    {
+      "id": "0193...",
+      "execution_id": "0193...",
+      "artifact_type": "git_diff",
+      "status": "ready",
+      "size_bytes": 1024,
+      "ready_at": "2026-12-09T04:00:05.000Z",
+      "created_at": "2026-12-09T04:00:00.000Z"
+    }
+  ],
+  "total": 1,
+  "limit": 50,
+  "offset": 0
+}
+```
+
+- 排序固定 `created_at DESC, id DESC`；`total` 与列表使用完全相同的过滤条件。
+- **只查询 `status='ready'`**：`uploading` / `failed` 既不返回，也不计入 total；过滤在 SQL 中完成，不依赖 Handler 二次筛选。
+- **不返回**：`task_id`（冗余）、`file_path`（内部存储布局）、`content`（文件内容）、`error_message`、`upload_started_at`（上传内部信息）、`sha256`（客户端声明值，不能冒充服务端校验结果）。
+- **`stored_sha256` 暂不返回**：当前仓库尚无 Artifact 写入路径，无法证明该列由 Hub 对最终存储内容计算；在写入逻辑落地并验证前，不对外宣称「已验证哈希」。
+- **`metadata_json` 暂不返回**：尚无受约束的写入 Schema，不能把任意 JSON 直接透传；后续定义白名单字段后再开放。
+- 本接口**不提供文件下载**；下载、路径包含校验与内容读取属于后续阶段。
+- 归属链 `project → task → execution` 的三级校验、列表与 `total` 查询在**同一个 `database.ReadTx`** 内完成；查询只按 `execution_id` 过滤并使用校验后的 ID。
+- 任一层不存在或不属于父级：`404 project_not_found / task_not_found / execution_not_found`，错误响应不含产物信息。
+- 只读：不写入、不修改上传状态、不发布事件；历史 execution 在项目 paused / archived 时仍可读。
 
 ### 3.3 取消（幂等）
 
