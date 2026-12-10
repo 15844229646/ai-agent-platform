@@ -409,6 +409,34 @@ func TestGitValidationRejectsNonRepoAndSubdirectory(t *testing.T) {
 	}
 }
 
+func TestProjectRevalidateRejectsReplacement(t *testing.T) {
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "projects")
+	projectRoot := filepath.Join(allowedRoot, "demo")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(projectRoot, 0o755); err != nil {
+		t.Fatalf("mkdir project: %v", err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	project, err := ValidateProjectRoot(projectRoot, []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("ValidateProjectRoot: %v", err)
+	}
+	if err := os.RemoveAll(projectRoot); err != nil {
+		t.Fatalf("remove project: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		makeJunction(t, projectRoot, outside)
+	} else {
+		makeSymlink(t, projectRoot, outside)
+	}
+	if err := project.Revalidate(); !errors.Is(err, ErrProjectOutsideAllowedRoots) {
+		t.Fatalf("Revalidate after replacement = %v", err)
+	}
+}
+
 func TestGitValidationTimeoutAndMissingGit(t *testing.T) {
 	validator := newGitValidator(t)
 	repo := filepath.Join(t.TempDir(), "repo")
