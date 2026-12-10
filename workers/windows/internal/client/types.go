@@ -85,7 +85,9 @@ type APIError struct {
 	StatusCode int
 	Code       string
 	Message    string
-	RequestID  string
+	// Reason 是 error.details.reason，用于区分同一状态码下的不同原因（例如产物冲突）。
+	Reason    string
+	RequestID string
 }
 
 func (apiError *APIError) Error() string {
@@ -150,6 +152,12 @@ var (
 func IsCode(err error, code string) bool {
 	var apiError *APIError
 	return errors.As(err, &apiError) && apiError.Code == code
+}
+
+// HasReason 判断 Hub 是否返回了指定的 details.reason。
+func HasReason(err error, reason string) bool {
+	var apiError *APIError
+	return errors.As(err, &apiError) && apiError.Reason == reason
 }
 
 // IsLeaseLost 判断错误是否表示当前 Execution 已不再属于本 Worker。

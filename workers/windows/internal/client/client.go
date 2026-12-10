@@ -323,21 +323,36 @@ func (client *Client) do(
 	}
 
 	var bodyReader io.Reader
+	contentType := ""
 	if requestBody != nil {
 		encoded, err := json.Marshal(requestBody)
 		if err != nil {
 			return fmt.Errorf("encode %s request: %w", operation, err)
 		}
 		bodyReader = bytes.NewReader(encoded)
+		contentType = "application/json"
 	}
-	request, err := http.NewRequestWithContext(ctx, method, requestURL, bodyReader)
+	request, err := client.newRequest(ctx, operation, method, requestURL,
+		bodyReader, contentType, claimToken)
 	if err != nil {
-		return fmt.Errorf("create %s request: %w", operation, err)
+		return err
+	}
+	return client.executeRequest(operation, request, destination)
+}
+
+// newRequest 构造带认证头的请求；所有传输都会经过这里。
+func (client *Client) newRequest(
+	ctx context.Context, operation, method, requestURL string, body io.Reader,
+	contentType, claimToken string,
+) (*http.Request, error) {
+	request, err := http.NewRequestWithContext(ctx, method, requestURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("create %s request: %w", operation, err)
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", client.userAgent)
-	if requestBody != nil {
-		request.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
 	}
 	if client.token != "" {
 		request.Header.Set("Authorization", "Bearer "+client.token)
@@ -345,7 +360,12 @@ func (client *Client) do(
 	if claimToken != "" {
 		request.Header.Set("X-Execution-Claim-Token", claimToken)
 	}
+	return request, nil
+}
 
+// executeRequest 发送请求并映射响应；401/403/404/409/5xx 的分类由 APIError 完成。
+func (client *Client) executeRequest(operation string, request *http.Request, destination any) error {
+	claimToken := request.Header.Get("X-Execution-Claim-Token")
 	response, err := client.http.Do(request)
 	if err != nil {
 		return redactSecrets(classifyTransportError(operation, err), client.token, claimToken)
@@ -369,11 +389,15 @@ func (client *Client) do(
 			Error struct {
 				Code    string `json:"code"`
 				Message string `json:"message"`
+				Details struct {
+					Reason string `json:"reason"`
+				} `json:"details"`
 			} `json:"error"`
 		}
 		if json.Unmarshal(body, &payload) == nil && payload.Error.Code != "" {
 			apiError.Code = payload.Error.Code
 			apiError.Message = sanitizeText(payload.Error.Message, client.token, claimToken)
+			apiError.Reason = payload.Error.Details.Reason
 		}
 		return redactSecrets(apiError, client.token, claimToken)
 	}
