@@ -1,124 +1,346 @@
 // Package main 是 Windows Agent Worker 的入口。
 //
-// 第三阶段实现。本文件当前只做启动自检与明确的「未实现」退出，
-// 不伪造任何注册、领取或执行行为。
+// A2-10-2 只实现配置、配对、凭据、Hub 客户端、心跳、Execution 客户端方法与
+// 本地状态；不自动领取任务，也不启动 OpenCode。
 package main
 
 import (
-	"bytes"
+	"bufio"
+	"context"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
 	"os"
-	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/client"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/credentials"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/execstate"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/instance"
 )
 
 // version 由构建时 -ldflags 覆盖。
 var version = "0.1.0-dev"
 
-func main() {
-	fmt.Printf("agent-worker %s\n", version)
-	fmt.Println("状态：第三阶段实现，当前为骨架。")
-	fmt.Println()
+const (
+	runtimeName = "worker"
+	usageText   = `用法: agent-worker [--config <path>] <command>
 
-	report, err := selfCheck()
-	fmt.Println(report)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "启动自检失败：%v\n", err)
+命令:
+  version        显示版本
+  check-config   加载并校验配置
+  check-hub      检查 Hub 连通性与 Worker Token
+  pair           使用 Pairing Code 配对（环境变量 WORKER_PAIRING_CODE 或 stdin）
+  heartbeat      启动心跳循环（Ctrl+C 退出）
+  status         显示本地执行状态
+`
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-
-	fmt.Println()
-	fmt.Println("自检通过。Worker 的注册、心跳、任务领取与执行将在第三阶段实现。")
-	fmt.Println("设计说明见 docs/agent-design.md。")
 }
 
-// selfCheck 验证本机是否具备执行前提，返回可读报告。
-//
-// 注意 opencode models 的已知行为（v2.2.5 实测）：
-// 进程刚启动时首次调用可能返回 0 行或行数偏少（模型列表缓存尚未加载完成），
-// 连续调用会逐步稳定到完整列表。所以这里必须重试，不能一次调用就判定不可用。
-func selfCheck() (string, error) {
-	var report strings.Builder
+func run(arguments []string) error {
+	flags := flag.NewFlagSet("agent-worker", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	configPath := flags.String("config", defaultConfigPath(), "worker config file")
+	flags.Usage = func() { fmt.Fprint(os.Stderr, usageText) }
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
 
-	versionOutput, err := runCommand("opencode", "--version")
+	command := "help"
+	if flags.NArg() > 0 {
+		command = flags.Arg(0)
+	}
+	switch command {
+	case "help":
+		fmt.Fprint(os.Stdout, usageText)
+		return nil
+	case "version":
+		fmt.Printf("agent-worker %s\n", version)
+		return nil
+	case "check-config":
+		return commandCheckConfig(*configPath)
+	case "check-hub":
+		return commandCheckHub(*configPath)
+	case "pair":
+		return commandPair(*configPath)
+	case "heartbeat":
+		return commandHeartbeat(*configPath)
+	case "status":
+		return commandStatus(*configPath)
+	default:
+		fmt.Fprint(os.Stderr, usageText)
+		return fmt.Errorf("unknown command %q", command)
+	}
+}
+
+func defaultConfigPath() string {
+	if fromEnv := strings.TrimSpace(os.Getenv("AGENT_WORKER_CONFIG")); fromEnv != "" {
+		return fromEnv
+	}
+	return "worker.json"
+}
+
+func commandCheckConfig(path string) error {
+	config, err := LoadConfig(path)
 	if err != nil {
-		return report.String(), fmt.Errorf("无法执行 opencode --version：%w（请确认 opencode 已安装并在 PATH 中）", err)
+		return err
 	}
-	openCodeVersion := firstNonEmptyLine(versionOutput)
-	report.WriteString(fmt.Sprintf("opencode 版本：%s\n", openCodeVersion))
-
-	modelLines, modelErr := listModelsWithRetry(4, 700*time.Millisecond)
-	report.WriteString(fmt.Sprintf("可用模型数量：%d\n", len(modelLines)))
-	if modelErr != nil {
-		return report.String(), modelErr
-	}
-
-	report.WriteString("前 3 个模型：\n")
-	for index, modelName := range modelLines {
-		if index >= 3 {
-			break
-		}
-		report.WriteString("  - " + modelName + "\n")
-	}
-	return report.String(), nil
+	fmt.Printf("hub_url: %s\n", config.HubURL)
+	fmt.Printf("worker_name: %s\n", config.WorkerName)
+	fmt.Printf("platform: %s\n", config.Platform)
+	fmt.Printf("hostname: %s\n", config.Hostname)
+	fmt.Printf("data_dir: %s\n", config.DataDir)
+	fmt.Printf("allowed_roots: %d\n", len(config.AllowedRoots))
+	fmt.Printf("heartbeat_interval_seconds: %d\n", config.HeartbeatIntervalSeconds)
+	fmt.Printf("claim_poll_seconds: %d\n", config.ClaimPollSeconds)
+	fmt.Printf("http_timeout_seconds: %d\n", config.HTTPTimeoutSeconds)
+	fmt.Printf("lease_renew_seconds: %d\n", config.LeaseRenewSeconds)
+	fmt.Printf("max_concurrency: %d\n", config.MaxConcurrency)
+	fmt.Printf("credentials_present: %t\n", credentials.NewSystemStore(config.DataDir).Exists())
+	return nil
 }
 
-// listModelsWithRetry 反复调用 opencode models，直到拿到非空列表或次数用尽。
-func listModelsWithRetry(maxAttempts int, delay time.Duration) ([]string, error) {
-	var lastLineCount int
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		output, err := runCommand("opencode", "models")
-		if err != nil {
-			return nil, fmt.Errorf("无法执行 opencode models：%w", err)
-		}
-		modelLines := nonEmptyLines(output)
-		lastLineCount = len(modelLines)
-		// 完整列表是 100 行以上；低于阈值说明缓存没加载完，继续重试。
-		if lastLineCount > 10 {
-			return modelLines, nil
-		}
-		if attempt < maxAttempts {
-			time.Sleep(delay)
-		}
+func commandCheckHub(path string) error {
+	config, err := LoadConfig(path)
+	if err != nil {
+		return err
 	}
-	return nil, fmt.Errorf(
-		"opencode models 连续 %d 次返回不足 10 行（最后一次 %d 行），无法确定可用模型列表",
-		maxAttempts, lastLineCount,
-	)
+	credential, err := loadCredential(config)
+	if err != nil {
+		return err
+	}
+	hubClient, err := newHubClient(config, credential.Token)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(config.HTTPTimeoutSeconds)*time.Second)
+	defer cancel()
+
+	if err := hubClient.CheckHealth(ctx); err != nil {
+		return fmt.Errorf("hub health check failed: %w", err)
+	}
+	heartbeat, err := hubClient.Heartbeat(ctx, version, runtimeName, version)
+	if err != nil {
+		if errors.Is(err, client.ErrUnauthorized) {
+			return errors.New("worker token is invalid or the worker is disabled; re-pair required")
+		}
+		return fmt.Errorf("worker authentication check failed: %w", err)
+	}
+	fmt.Printf("hub: reachable\n")
+	fmt.Printf("worker_id: %s\n", heartbeat.WorkerID)
+	fmt.Printf("status: %s\n", heartbeat.Status)
+	fmt.Printf("server_time: %s\n", heartbeat.ServerTime.UTC().Format(time.RFC3339))
+	return nil
 }
 
-// runCommand 执行外部命令并把 stdout/stderr 合并返回。
-// 显式给出空的 stdin：stdin 为 nil 时子进程拿到的是无效句柄，opencode 会提前退出。
-func runCommand(name string, arguments ...string) (string, error) {
-	command := exec.Command(name, arguments...)
-	command.Stdin = strings.NewReader("")
-
-	var outputBuffer bytes.Buffer
-	command.Stdout = &outputBuffer
-	command.Stderr = &outputBuffer
-
-	if err := command.Run(); err != nil {
-		return outputBuffer.String(), err
+func commandPair(path string) error {
+	config, err := LoadConfig(path)
+	if err != nil {
+		return err
 	}
-	return outputBuffer.String(), nil
+	lock, err := instance.Acquire(config.WorkerName)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
+	store := credentials.NewSystemStore(config.DataDir)
+	if store.Exists() {
+		return fmt.Errorf("credentials already exist at %s; delete them explicitly to re-pair", store.Path())
+	}
+
+	pairingCode, err := readPairingCode()
+	if err != nil {
+		return err
+	}
+	hubClient, err := client.New(client.Options{
+		BaseURL: config.HubURL,
+		Timeout: time.Duration(config.HTTPTimeoutSeconds) * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(config.HTTPTimeoutSeconds)*time.Second)
+	defer cancel()
+
+	result, err := hubClient.Pair(ctx, pairingCode)
+	if err != nil {
+		return fmt.Errorf("pair with hub: %w", err)
+	}
+	if result.Worker.Name != config.WorkerName {
+		fmt.Fprintf(os.Stderr,
+			"warning: paired worker name %q differs from config worker_name %q; update the config\n",
+			result.Worker.Name, config.WorkerName)
+	}
+	if err := store.Save(credentials.Data{
+		HubURL:     canonicalHubURL(config.HubURL),
+		WorkerID:   result.Worker.ID,
+		WorkerName: result.Worker.Name,
+		Token:      result.Token,
+	}); err != nil {
+		return fmt.Errorf("save credentials: %w", err)
+	}
+	fmt.Printf("paired worker: %s (%s)\n", result.Worker.Name, result.Worker.ID)
+	fmt.Println("credentials saved with platform protection")
+	return nil
 }
 
-func nonEmptyLines(content string) []string {
-	trimmedLines := make([]string, 0, 32)
-	for _, line := range strings.Split(content, "\n") {
-		cleaned := strings.TrimSpace(line)
-		if cleaned != "" {
-			trimmedLines = append(trimmedLines, cleaned)
+func commandHeartbeat(path string) error {
+	config, err := LoadConfig(path)
+	if err != nil {
+		return err
+	}
+	credential, err := loadCredential(config)
+	if err != nil {
+		return err
+	}
+	lock, err := instance.Acquire(config.WorkerName)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
+	state, err := execstate.Open(config.StatePath())
+	if err != nil {
+		return err
+	}
+	if state.Snapshot().Active() {
+		fmt.Fprintf(os.Stderr,
+			"warning: active execution %s recorded; recovery is deferred to a later phase\n",
+			state.Snapshot().ExecutionID)
+	}
+
+	hubClient, err := newHubClient(config, credential.Token)
+	if err != nil {
+		return err
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	runner := client.NewHeartbeatRunner(hubClient, client.HeartbeatOptions{
+		Interval:       time.Duration(config.HeartbeatIntervalSeconds) * time.Second,
+		Version:        version,
+		Runtime:        runtimeName,
+		RuntimeVersion: version,
+		Logger:         logger,
+		OnSuccess: func(serverTime time.Time) {
+			if err := state.MarkHeartbeat(serverTime); err != nil {
+				logger.Warn("persist heartbeat time failed", "error", err)
+			}
+		},
+	})
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	if err := runner.Start(ctx); err != nil {
+		return err
+	}
+	fmt.Println("heartbeat started; press Ctrl+C to stop")
+	<-ctx.Done()
+	runner.Stop()
+	if err := runner.Wait(); err != nil {
+		if errors.Is(err, client.ErrUnauthorized) {
+			return errors.New("worker token is invalid or the worker is disabled; heartbeat stopped")
+		}
+		return err
+	}
+	fmt.Println("heartbeat stopped")
+	return nil
+}
+
+func commandStatus(path string) error {
+	config, err := LoadConfig(path)
+	if err != nil {
+		return err
+	}
+	state, err := execstate.Open(config.StatePath())
+	if err != nil {
+		return err
+	}
+	snapshot := state.Snapshot()
+	fmt.Printf("worker_id: %s\n", snapshot.WorkerID)
+	fmt.Printf("credentials_present: %t\n", credentials.NewSystemStore(config.DataDir).Exists())
+	if snapshot.Active() {
+		fmt.Printf("active_execution: %s\n", snapshot.ExecutionID)
+		fmt.Printf("active_task: %s\n", snapshot.TaskID)
+		fmt.Printf("project_root: %s\n", snapshot.ProjectRoot)
+		fmt.Printf("phase: %s\n", snapshot.Phase)
+	} else {
+		fmt.Println("active_execution: none")
+	}
+	if snapshot.LastHeartbeatAt != nil {
+		fmt.Printf("last_heartbeat_at: %s\n", snapshot.LastHeartbeatAt.UTC().Format(time.RFC3339))
+	}
+	if snapshot.LastRenewAt != nil {
+		fmt.Printf("last_renew_at: %s\n", snapshot.LastRenewAt.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+func loadCredential(config Config) (*credentials.Data, error) {
+	store := credentials.NewSystemStore(config.DataDir)
+	data, err := store.Load()
+	if errors.Is(err, credentials.ErrNotFound) {
+		return nil, errors.New("worker credentials not found; run the pair command first")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load credentials: %w", err)
+	}
+	if canonicalHubURL(data.HubURL) != canonicalHubURL(config.HubURL) {
+		return nil, errors.New("credentials belong to a different hub_url; re-pair required")
+	}
+	return data, nil
+}
+
+func newHubClient(config Config, token string) (*client.Client, error) {
+	return client.New(client.Options{
+		BaseURL: config.HubURL,
+		Token:   token,
+		Timeout: time.Duration(config.HTTPTimeoutSeconds) * time.Second,
+	})
+}
+
+func readPairingCode() (string, error) {
+	if fromEnv := strings.TrimSpace(os.Getenv("WORKER_PAIRING_CODE")); fromEnv != "" {
+		return fromEnv, nil
+	}
+	fmt.Fprint(os.Stderr, "pairing code: ")
+	reader := bufio.NewReader(os.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		if strings.TrimSpace(line) == "" {
+			return "", fmt.Errorf("read pairing code: %w", err)
 		}
 	}
-	return trimmedLines
+	code := strings.TrimSpace(line)
+	if code == "" {
+		return "", errors.New("pairing code must not be empty")
+	}
+	return code, nil
 }
 
-func firstNonEmptyLine(content string) string {
-	lines := nonEmptyLines(content)
-	if len(lines) == 0 {
-		return "(未返回版本号)"
+func canonicalHubURL(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	}
-	return lines[0]
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	return strings.TrimRight(parsed.String(), "/")
 }

@@ -1,15 +1,13 @@
 {
   "hub_url": "http://127.0.0.1:8765",
-  "agent_name": "worker-desktop-01",
-  "enrollment_token": "",
-  "opencode_path": "opencode",
-  "opencode_serve_port": 0,
-  "default_model": "commandcode/deepseek/deepseek-v4.1-flash",
+  "worker_name": "worker-desktop-01",
+  "platform": "windows",
+  "hostname": "",
+  "data_dir": "./data",
   "allowed_roots": ["C:\\Projects"],
-  "poll_interval_seconds": 5,
   "heartbeat_interval_seconds": 10,
-  "task_timeout_seconds": 1800,
-  "opencode_flags": ["--auto"],
-  "log_batch_size": 50,
-  "log_batch_interval_ms": 500
+  "claim_poll_seconds": 5,
+  "http_timeout_seconds": 30,
+  "lease_renew_seconds": 60,
+  "max_concurrency": 1
 }
