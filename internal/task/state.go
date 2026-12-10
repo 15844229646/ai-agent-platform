@@ -136,8 +136,11 @@ func NextStatuses(from Status) []Status {
 
 // MustReleaseExecution 判断从 from 转到 to 时是否必须结束当前 execution。
 //
-// 所有离开「占用执行权」状态的路径都必须结束 execution，
+// 只有「离开占用执行权」时才必须结束 execution：
+// claimed、running、waiting_approval 之间仍是同一轮次，不释放；
+// 从上述三态转到任何非占用态（pending、review 或终态）必须释放，
 // 否则会违反「同一任务最多一个活跃轮次」的不变式。
+// 来源非占用态本身没有活跃轮次，转到任何状态都不释放。
 func MustReleaseExecution(from, to Status) bool {
-	return from.OccupiesExecution()
+	return from.OccupiesExecution() && !to.OccupiesExecution()
 }

@@ -398,7 +398,7 @@ func (service *Service) markRunningWith(
 // RenewLease 续租。
 //
 // 校验：execution 仍 active + claim token 匹配 + 租约未过期。
-// 任一失败返回对应领域错误，caller 应把任务放进 abandon_task_ids。
+// 任一失败返回对应领域错误，caller（Worker）据此判定 LOST 并杀子进程树，不再联系 Hub。
 func (service *Service) RenewLease(
 	ctx context.Context, executionID, claimTokenHash string,
 ) (time.Time, error) {

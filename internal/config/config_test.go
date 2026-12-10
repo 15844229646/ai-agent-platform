@@ -302,3 +302,51 @@ func TestValidateArtifactsLocationPhysical(t *testing.T) {
 		}
 	})
 }
+
+// P1-T9/P1-T13: lease_sweep_interval_seconds out of range rejected at Load
+func TestRejectsSweepIntervalOutOfRange(t *testing.T) {
+	cases := map[string]string{
+		"zero":                `{"lease_sweep_interval_seconds": 0}`,
+		"negative":            `{"lease_sweep_interval_seconds": -5}`,
+		"too small":           `{"lease_sweep_interval_seconds": 4}`,
+		"too large":           `{"lease_sweep_interval_seconds": 301}`,
+		"not less than lease": `{"lease_seconds": 120, "lease_sweep_interval_seconds": 120}`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "hub.json")
+			if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			_, err := Load(configPath)
+			if err == nil {
+				t.Fatalf("expected error for %s", name)
+			}
+			if !strings.Contains(err.Error(), "lease_sweep_interval_seconds") {
+				t.Fatalf("expected sweep error for %s, got %v", name, err)
+			}
+		})
+	}
+}
+
+func TestAcceptsSweepIntervalValidRange(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if cfg.LeaseSweepIntervalSecs != 30 {
+		t.Fatalf("default = %d, want 30", cfg.LeaseSweepIntervalSecs)
+	}
+	configPath := filepath.Join(t.TempDir(), "hub.json")
+	content := `{"lease_sweep_interval_seconds": 45}`
+	if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = Load(configPath)
+	if err != nil {
+		t.Fatalf("Load valid: %v", err)
+	}
+	if cfg.LeaseSweepIntervalSecs != 45 {
+		t.Fatalf("got %d, want 45", cfg.LeaseSweepIntervalSecs)
+	}
+}

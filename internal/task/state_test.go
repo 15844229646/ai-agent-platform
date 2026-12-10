@@ -113,31 +113,36 @@ func TestOccupiesExecutionCoversThreeStates(t *testing.T) {
 // 否则会违反「同一任务最多一个活跃轮次」。
 func TestMustReleaseExecutionOnEveryExitPath(t *testing.T) {
 	cases := []struct {
-		from Status
-		to   Status
+		from    Status
+		to      Status
+		release bool
 	}{
-		{StatusClaimed, StatusRunning},         // 不结束，仍是同一轮
-		{StatusClaimed, StatusPending},         // 结束
-		{StatusClaimed, StatusFailed},          // 结束
-		{StatusRunning, StatusReview},          // 结束
-		{StatusRunning, StatusFailed},          // 结束
-		{StatusRunning, StatusPending},         // 结束
-		{StatusWaitingApproval, StatusRunning}, // 不结束，仍是同一轮
-		{StatusWaitingApproval, StatusFailed},  // 结束
-		{StatusWaitingApproval, StatusPending}, // 结束
+		// 占用态之间仍是同一轮次，不释放。
+		{StatusClaimed, StatusRunning, false},
+		{StatusRunning, StatusWaitingApproval, false},
+		{StatusWaitingApproval, StatusRunning, false},
+		// 从占用态离开到非占用态，必须释放。
+		{StatusClaimed, StatusPending, true},
+		{StatusClaimed, StatusFailed, true},
+		{StatusClaimed, StatusCancelled, true},
+		{StatusRunning, StatusReview, true},
+		{StatusRunning, StatusFailed, true},
+		{StatusRunning, StatusPending, true},
+		{StatusRunning, StatusCancelled, true},
+		{StatusWaitingApproval, StatusFailed, true},
+		{StatusWaitingApproval, StatusPending, true},
+		{StatusWaitingApproval, StatusCancelled, true},
+		// 来源非占用态没有活跃轮次，不释放。
+		{StatusPending, StatusClaimed, false},
+		{StatusReview, StatusCompleted, false},
+	}
+	if len(cases) != 15 {
+		t.Fatalf("expected 15 truth-table cases, got %d", len(cases))
 	}
 	for _, item := range cases {
-		if !MustReleaseExecution(item.from, item.to) {
-			t.Errorf("%s -> %s should require releasing the execution", item.from, item.to)
+		if actual := MustReleaseExecution(item.from, item.to); actual != item.release {
+			t.Errorf("%s -> %s: expected release=%v, got %v", item.from, item.to, item.release, actual)
 		}
-	}
-
-	// 不占用执行权的状态无需释放
-	if MustReleaseExecution(StatusPending, StatusClaimed) {
-		t.Error("pending has no execution to release")
-	}
-	if MustReleaseExecution(StatusReview, StatusCompleted) {
-		t.Error("review already has no active execution")
 	}
 }
 

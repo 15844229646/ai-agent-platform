@@ -135,6 +135,16 @@ func (cfg *Config) validate() error {
 	if cfg.HeartbeatIntervalSeconds < 5 || cfg.HeartbeatIntervalSeconds > 60 {
 		return fmt.Errorf("heartbeat_interval_seconds must be between 5 and 60, got %d", cfg.HeartbeatIntervalSeconds)
 	}
+	if cfg.LeaseSweepIntervalSecs < 5 || cfg.LeaseSweepIntervalSecs > 300 {
+		return fmt.Errorf("lease_sweep_interval_seconds must be between 5 and 300, got %d", cfg.LeaseSweepIntervalSecs)
+	}
+	// 回收周期必须短于租约，否则租约过期后无人回收，超时语义不成立。
+	if cfg.LeaseSweepIntervalSecs >= cfg.LeaseSeconds {
+		return fmt.Errorf(
+			"lease_sweep_interval_seconds (%d) must be less than lease_seconds (%d)",
+			cfg.LeaseSweepIntervalSecs, cfg.LeaseSeconds,
+		)
+	}
 	// 心跳必须显著小于租约，否则一次网络抖动就会导致误回收。
 	if cfg.HeartbeatIntervalSeconds*3 > cfg.LeaseSeconds {
 		return fmt.Errorf(

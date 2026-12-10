@@ -127,6 +127,19 @@ func run() error {
 		ArtifactsDir: appConfig.ArtifactsDir(),
 	}, busPublisher{bus: bus})
 
+	// Hub Sweep：周期回收过期租约、强制取消、审批过期与送达期限证据收尾。
+	// 先起 sweep 再起 HTTP；关停时先停 sweep（见 shutdown 段），保证不在关库后写库。
+	sweepContext, stopSweep := context.WithCancel(context.Background())
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		taskService.RunSweeper(sweepContext, execution.SweepOptions{
+			Interval:    time.Duration(appConfig.LeaseSweepIntervalSecs) * time.Second,
+			BatchLimit:  100,
+			CancelGrace: time.Duration(appConfig.CancelGraceSeconds) * time.Second,
+		})
+	}()
+
 	// 启动时修复中断的上传并清理超时临时/孤儿文件；失败只记录，不阻塞服务。
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	cleanupResult, cleanupErr := taskService.CleanupArtifacts(cleanupCtx)
@@ -177,10 +190,18 @@ func run() error {
 
 	select {
 	case receiveErr := <-serverErrors:
+		// HTTP 已异常退出：先停 sweep 并等其真正退出，避免它在 db.Close() 后继续写库。
+		stopSweep()
+		waitSweepDone(sweepDone, logger)
 		return fmt.Errorf("http server: %w", receiveErr)
 	case receivedSignal := <-shutdownSignals:
 		logger.Info("shutdown signal received", "signal", receivedSignal.String())
 	}
+
+	// 关停顺序：先停 sweep 并等其真正退出，再停 HTTP。
+	// db.Close() 由更早注册的 defer 在最后执行（LIFO），sweep 不会在关库后写库。
+	stopSweep()
+	waitSweepDone(sweepDone, logger)
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -190,6 +211,35 @@ func run() error {
 
 	logger.Info("hub stopped")
 	return nil
+}
+
+// waitSweepDone 等待 sweep goroutine 真正退出后才返回。
+//
+// 本函数的保证来自顺序，而非 context 取消语义：只有等 sweepDone 关闭
+// （即 RunSweeper 返回、其在途事务已全部提交或回滚）之后才允许继续关停，
+// 从而保证 db.Close() 之后不再有任何 sweep 写库。
+//
+// 关于 ctx 与事务的关系（database/sql 标准语义）：BeginTx 传入的 ctx 持续
+// 约束整个事务直至提交或回滚；取消时 awaitDone 会尝试回滚事务，Commit 入口
+// 检查到 ctx 已取消时直接返回错误。但取消与 Commit 并发时存在完成状态竞争：
+// Commit 通过入口检查后、驱动提交完成前被取消，提交仍可能完成——因此不能
+// 只凭 ctx 取消断言在途事务必被回滚，必须等 goroutine 退出这一事实。
+//
+// 5 秒只是一次告警阈值，不是放行条件：超时不放行，每 5 秒记一次 Warn 并继续等。
+// 代价是 sweep 若在驱动层真正卡死，进程会停在关停阶段等待人工干预；
+// 这比带着未收尾的 sweep 并发关闭数据库更安全。
+func waitSweepDone(sweepDone <-chan struct{}, logger *slog.Logger) {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-sweepDone:
+			return
+		case <-timer.C:
+			logger.Warn("lease sweep did not stop within 5s; waiting for it to finish before closing db")
+			timer.Reset(5 * time.Second)
+		}
+	}
 }
 
 // busPublisher 把 event.Bus 适配成 execution.Publisher 的窄接口。
