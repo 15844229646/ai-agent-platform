@@ -314,5 +314,36 @@ workers/windows/internal/client/types.go    APIError.Reason、HasReason
 
 ## 13. 提交与 CI 结果
 
-- 代码提交：见本节回填
-- GitHub Actions：待回填
+代码提交：
+
+```text
+12a4dbf3ad2529a5645c62a535d343ac9e78db18
+feat(worker): add execution result store and reliable reporting
+```
+
+GitHub Actions（`Go Tests with Race Detector`）：
+
+```text
+run id   48461779134
+commit   12a4dbf3ad2529a5645c62a535d343ac9e78db18
+conclusion success
+```
+
+| Job | 结果 |
+|---|---|
+| Build (CGO disabled, production config) | success（build / vet / test 全通过） |
+| Race Detector | success（`go test -race -count=1 ./...` + execution/database 各 `-count=5` 加压） |
+| Format & Vet | success（gofmt 与 go vet） |
+
+Race 日志检查（Job `148863654707`）：
+
+```text
+DATA RACE 出现次数：0
+FAIL 行数：0
+workers/windows/internal/results         ok（-race）
+workers/windows/internal/results/mapping ok（-race）
+internal/execution                       ok（-race，stress 258.5s）
+internal/database                        ok（-race，stress 24.6s）
+```
+
+说明：本地 Windows 无 C 编译器，不能本地运行 `-race`；上述 Race / Stress 结论来自 GitHub Actions 真实执行，不是本地推断。
