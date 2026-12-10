@@ -23,6 +23,7 @@ import (
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/credentials"
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/execstate"
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/instance"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/verify"
 )
 
 // version 由构建时 -ldflags 覆盖。
@@ -96,7 +97,12 @@ func defaultConfigPath() string {
 }
 
 func commandCheckConfig(path string) error {
-	config, err := LoadConfig(path)
+	config, err := loadConfigForRun(path)
+	if err != nil {
+		return err
+	}
+	gitValidator, err := verify.NewGitValidator(
+		config.GitPath, time.Duration(config.GitTimeoutSeconds)*time.Second)
 	if err != nil {
 		return err
 	}
@@ -111,12 +117,13 @@ func commandCheckConfig(path string) error {
 	fmt.Printf("http_timeout_seconds: %d\n", config.HTTPTimeoutSeconds)
 	fmt.Printf("lease_renew_seconds: %d\n", config.LeaseRenewSeconds)
 	fmt.Printf("max_concurrency: %d\n", config.MaxConcurrency)
+	fmt.Printf("git_path: %s\n", gitValidator.Path())
 	fmt.Printf("credentials_present: %t\n", credentials.NewSystemStore(config.DataDir).Exists())
 	return nil
 }
 
 func commandCheckHub(path string) error {
-	config, err := LoadConfig(path)
+	config, err := loadConfigForRun(path)
 	if err != nil {
 		return err
 	}
@@ -150,7 +157,7 @@ func commandCheckHub(path string) error {
 }
 
 func commandPair(path string) error {
-	config, err := LoadConfig(path)
+	config, err := loadConfigForRun(path)
 	if err != nil {
 		return err
 	}
@@ -203,7 +210,7 @@ func commandPair(path string) error {
 }
 
 func commandHeartbeat(path string) error {
-	config, err := LoadConfig(path)
+	config, err := loadConfigForRun(path)
 	if err != nil {
 		return err
 	}
@@ -265,7 +272,7 @@ func commandHeartbeat(path string) error {
 }
 
 func commandStatus(path string) error {
-	config, err := LoadConfig(path)
+	config, err := loadConfigForRun(path)
 	if err != nil {
 		return err
 	}
@@ -291,6 +298,21 @@ func commandStatus(path string) error {
 		fmt.Printf("last_renew_at: %s\n", snapshot.LastRenewAt.UTC().Format(time.RFC3339))
 	}
 	return nil
+}
+
+// loadConfigForRun 在加载配置后创建 data_dir 并做真实物理路径隔离检查。
+func loadConfigForRun(path string) (Config, error) {
+	config, err := LoadConfig(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := os.MkdirAll(config.DataDir, 0o700); err != nil {
+		return Config{}, fmt.Errorf("create data_dir: %w", err)
+	}
+	if err := verify.ValidateDataDirIsolation(config.DataDir, config.AllowedRoots); err != nil {
+		return Config{}, err
+	}
+	return config, nil
 }
 
 func loadCredential(config Config) (*credentials.Data, error) {

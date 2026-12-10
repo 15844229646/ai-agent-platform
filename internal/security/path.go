@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -131,7 +132,14 @@ func (checker *PathChecker) IsAllowed(targetPath string) bool {
 // 用 filepath.Rel 而不是字符串前缀：实测 `D:\.AcmpJobX\proj` 与根 `D:\.AcmpJob`
 // 前缀相同但完全不是子目录，前缀比较会误判为允许。
 func isContained(rootPath, targetPath string) bool {
-	relativePath, err := filepath.Rel(rootPath, targetPath)
+	left := filepath.Clean(rootPath)
+	right := filepath.Clean(targetPath)
+	if runtime.GOOS == "windows" {
+		// Windows 路径大小写不敏感；Rel 按元素比较，先统一大小写。
+		left = strings.ToLower(left)
+		right = strings.ToLower(right)
+	}
+	relativePath, err := filepath.Rel(left, right)
 	if err != nil {
 		// 跨卷、UNC、不同根：无法建立相对关系，一律拒绝，不做任何 fallback。
 		return false
@@ -213,4 +221,15 @@ func isVolumeRootPrefix(pathValue string) bool {
 // EqualPathFold 按 Windows 语义比较两个已规范化路径（大小写不敏感）。
 func EqualPathFold(left, right string) bool {
 	return strings.EqualFold(strings.ReplaceAll(left, "\\", "/"), strings.ReplaceAll(right, "\\", "/"))
+}
+
+// PathWithinRoot 判断 target 是否等于 root 或位于 root 之下。
+//
+// 两个路径都应来自真实物理路径解析（security.ResolveRealPath）或同一个
+// 可信来源；函数只做包含判定，不解析符号链接。
+func PathWithinRoot(rootPath, targetPath string) bool {
+	if strings.TrimSpace(rootPath) == "" || strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	return isContained(filepath.Clean(rootPath), filepath.Clean(targetPath))
 }

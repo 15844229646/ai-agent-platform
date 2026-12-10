@@ -78,11 +78,12 @@ func TestHeartbeatRunnerStopsOnUnauthorized(t *testing.T) {
 	if err := runner.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for atomic.LoadInt32(&calls) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-runner.Done():
+	case <-time.After(2 * time.Second):
+		runner.Stop()
+		t.Fatal("heartbeat loop did not stop on unauthorized")
 	}
-	runner.Stop()
 	if err := runner.Wait(); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("Wait = %v, want ErrUnauthorized", err)
 	}

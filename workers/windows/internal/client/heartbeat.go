@@ -96,7 +96,9 @@ func (runner *HeartbeatRunner) Done() <-chan struct{} {
 }
 
 func (runner *HeartbeatRunner) loop(ctx context.Context) {
-	runner.send(ctx)
+	if !runner.send(ctx) {
+		return
+	}
 	ticker := time.NewTicker(runner.options.Interval)
 	defer ticker.Stop()
 	for {

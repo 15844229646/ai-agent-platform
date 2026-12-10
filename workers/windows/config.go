@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/acmpjob/ai-agent-platform/internal/security"
 )
 
 // Config 是 Worker 启动级配置。凭据不在此文件中，见 credentials 包。
@@ -25,6 +27,8 @@ type Config struct {
 	ClaimPollSeconds         int      `json:"claim_poll_seconds"`
 	HTTPTimeoutSeconds       int      `json:"http_timeout_seconds"`
 	LeaseRenewSeconds        int      `json:"lease_renew_seconds"`
+	GitPath                  string   `json:"git_path"`
+	GitTimeoutSeconds        int      `json:"git_timeout_seconds"`
 	MaxConcurrency           int      `json:"max_concurrency"`
 }
 
@@ -41,6 +45,8 @@ func DefaultConfig() Config {
 		ClaimPollSeconds:         5,
 		HTTPTimeoutSeconds:       30,
 		LeaseRenewSeconds:        60,
+		GitPath:                  "git",
+		GitTimeoutSeconds:        15,
 		MaxConcurrency:           1,
 	}
 }
@@ -147,6 +153,12 @@ func (config *Config) Validate() error {
 	if config.LeaseRenewSeconds < 5 || config.LeaseRenewSeconds > 600 {
 		return errors.New("lease_renew_seconds must be between 5 and 600")
 	}
+	if config.GitTimeoutSeconds < 1 || config.GitTimeoutSeconds > 120 {
+		return errors.New("git_timeout_seconds must be between 1 and 120")
+	}
+	if config.GitPath != "" && config.GitPath != "git" && !filepath.IsAbs(config.GitPath) {
+		return errors.New("git_path must be \"git\" or an absolute path")
+	}
 	if config.MaxConcurrency != 1 {
 		return errors.New("max_concurrency must be 1 in the current version")
 	}
@@ -165,21 +177,7 @@ func pathsOverlap(leftPath, rightPath string) bool {
 }
 
 func pathContains(parentPath, childPath string) bool {
-	parent := filepath.Clean(parentPath)
-	child := filepath.Clean(childPath)
-	if runtime.GOOS == "windows" {
-		parent = strings.ToLower(parent)
-		child = strings.ToLower(child)
-	}
-	relativePath, err := filepath.Rel(parent, child)
-	if err != nil || filepath.IsAbs(relativePath) {
-		return false
-	}
-	if relativePath == "." {
-		return true
-	}
-	return relativePath != ".." &&
-		!strings.HasPrefix(relativePath, ".."+string(filepath.Separator))
+	return security.PathWithinRoot(parentPath, childPath)
 }
 
 // CredentialsPath 返回 DPAPI 加密凭据文件路径。

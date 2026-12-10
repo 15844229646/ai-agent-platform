@@ -120,6 +120,14 @@ func TestLoadConfigValidation(t *testing.T) {
 		{"concurrency", func(content string) string {
 			return strings.Replace(content, `"max_concurrency": 1`, `"max_concurrency": 2`, 1)
 		}},
+		{"relative git path", func(content string) string {
+			return strings.Replace(content, `"max_concurrency": 1`,
+				`"max_concurrency": 1, "git_path": "tools/git"`, 1)
+		}},
+		{"git timeout", func(content string) string {
+			return strings.Replace(content, `"max_concurrency": 1`,
+				`"max_concurrency": 1, "git_timeout_seconds": 0`, 1)
+		}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

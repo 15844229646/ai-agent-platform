@@ -9,5 +9,7 @@
   "claim_poll_seconds": 5,
   "http_timeout_seconds": 30,
   "lease_renew_seconds": 60,
+  "git_path": "git",
+  "git_timeout_seconds": 15,
   "max_concurrency": 1
 }

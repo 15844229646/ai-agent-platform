@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -827,24 +826,9 @@ func resolveExistingPath(path string) (string, error) {
 	return security.ResolveRealPath(path)
 }
 
-// pathWithinRoot 判断 target 是否等于 root 或位于其下。
-// Windows 路径大小写不敏感，比较前统一小写。
+// pathWithinRoot 判断 target 是否等于 root 或位于其下（含 Windows 大小写）。
 func pathWithinRoot(root, target string) bool {
-	left := filepath.Clean(root)
-	right := filepath.Clean(target)
-	if runtime.GOOS == "windows" {
-		left = strings.ToLower(left)
-		right = strings.ToLower(right)
-	}
-	relativePath, err := filepath.Rel(left, right)
-	if err != nil || filepath.IsAbs(relativePath) {
-		return false
-	}
-	if relativePath == "." {
-		return true
-	}
-	return relativePath != ".." &&
-		!strings.HasPrefix(relativePath, ".."+string(filepath.Separator))
+	return security.PathWithinRoot(root, target)
 }
 
 // artifactsRoot 返回规范化后的绝对路径；未配置时拒绝所有文件操作。

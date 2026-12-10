@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/acmpjob/ai-agent-platform/internal/security"
@@ -219,20 +218,5 @@ func pathsOverlap(left, right string) bool {
 }
 
 func pathContains(parentPath, childPath string) bool {
-	parent := filepath.Clean(parentPath)
-	child := filepath.Clean(childPath)
-	if runtime.GOOS == "windows" {
-		// Windows 路径大小写不敏感；filepath.Rel 本身按元素比较，需先统一大小写。
-		parent = strings.ToLower(parent)
-		child = strings.ToLower(child)
-	}
-	relativePath, err := filepath.Rel(parent, child)
-	if err != nil || filepath.IsAbs(relativePath) {
-		return false
-	}
-	if relativePath == "." {
-		return true
-	}
-	return relativePath != ".." &&
-		!strings.HasPrefix(relativePath, ".."+string(filepath.Separator))
+	return security.PathWithinRoot(parentPath, childPath)
 }
