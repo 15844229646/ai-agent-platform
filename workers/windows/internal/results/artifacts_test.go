@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -62,8 +64,9 @@ func TestArtifactPolicyRejectsEscapesAndSecrets(t *testing.T) {
 	outside := t.TempDir()
 	writeTestFile(t, outside, "outside.txt", "outside")
 	writeTestFile(t, root, "worker-data/state.json", "{}")
-
-	policy, err := NewArtifactPolicy(root, filepath.Join(root, "worker-data"), 0)
+	// DataDir 必须与 ProjectRoot 非交叉（构造期拒绝，见 TestArtifactPolicyRejectsDataDirCrossing）；
+	// 此处用独立 DataDir，worker-data/state.json 的拒绝由敏感名/约定覆盖在交叉测试中验证。
+	policy, err := NewArtifactPolicy(root, t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("new policy: %v", err)
 	}
@@ -74,7 +77,6 @@ func TestArtifactPolicyRejectsEscapesAndSecrets(t *testing.T) {
 		".git/config",
 		".env",
 		"deploy/server.pem",
-		"worker-data/state.json",
 	}
 	for _, relativePath := range cases {
 		if _, err := policy.CollectFile("test_result", relativePath, nil); !errors.Is(err, ErrArtifactRejected) {
@@ -101,54 +103,87 @@ func TestArtifactPolicyRejectsSymlinkedFile(t *testing.T) {
 	}
 }
 
-// P3-13: Windows Junction/Reparse 目录下的文件必须被拒绝（真实路径逃逸或非普通文件组件）。
-func TestArtifactPolicyRejectsJunctionEscape(t *testing.T) {
+// P3-13: 真实 NTFS Junction 指向 ProjectRoot 外部时必须拒绝（非 os.Symlink 冒充）。
+func TestArtifactPolicyRejectsNTFSJunctionEscape(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("NTFS Junction is Windows-only")
+	}
 	root := t.TempDir()
 	outside := t.TempDir()
 	writeTestFile(t, outside, "secret.txt", "outside content")
+	writeTestFile(t, root, "src/code.go", "package x")
 	junctionPath := filepath.Join(root, "junction")
-	if err := os.Mkdir(junctionPath, 0o700); err != nil {
-		t.Fatalf("mkdir junction placeholder: %v", err)
+	command := exec.Command("cmd", "/c", "mklink", "/J", junctionPath, outside)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Skipf("cannot create NTFS junction (SKIP, not PASS): %v (%s)", err, strings.TrimSpace(string(output)))
 	}
-	if err := os.RemoveAll(junctionPath); err != nil {
-		t.Fatalf("remove placeholder: %v", err)
+	// 证据：mklink 成功且 junction 可读回重定向目标（Windows Junction 在 Go 中未必置 ModeSymlink）。
+	if target, err := os.Readlink(junctionPath); err != nil || target == "" {
+		t.Fatalf("readlink junction target = %q err=%v, want non-empty junction target", target, err)
 	}
-	linked := false
-	for _, cmdName := range []string{"mklink"} {
-		_ = cmdName
-		break
-	}
-	// 使用 os.Symlink 创建目录链接；Windows 上目录 symlink 同样是 reparse point，
-	// ResolveRealPath 应解析到 outside 并按逃逸拒绝。无权限时跳过（环境限制，非 PASS）。
-	if err := os.Symlink(outside, junctionPath); err != nil {
-		t.Skipf("directory symlink/junction not available: %v", err)
-	}
-	linked = true
-	_ = linked
 	policy, err := NewArtifactPolicy(root, "", 0)
 	if err != nil {
 		t.Fatalf("new policy: %v", err)
 	}
 	if _, err := policy.CollectFile("test_result", "junction/secret.txt", nil); !errors.Is(err, ErrArtifactRejected) && !errors.Is(err, ErrArtifactChanged) {
-		t.Fatalf("junction escape was not rejected: %v", err)
+		t.Fatalf("NTFS junction escape was not rejected: %v", err)
+	}
+	if _, err := policy.CollectFile("test_result", "src/code.go", nil); err != nil {
+		t.Fatalf("real file inside project must still collect: %v", err)
 	}
 }
 
-// P3-13: DataDir 与 ProjectRoot 交叉时，DataDir 内文件不可读（已有覆盖点上显式交叉断言）。
-func TestArtifactPolicyRejectsDataDirCrossing(t *testing.T) {
+// P3-13: 目录 symlink 逃逸（与 Junction 分开命名，继续保留的独立证据）。
+func TestArtifactPolicyRejectsDirSymlinkEscape(t *testing.T) {
 	root := t.TempDir()
-	dataDir := filepath.Join(root, "worker-data")
-	writeTestFile(t, root, "worker-data/state.json", "{}")
-	writeTestFile(t, root, "src/code.go", "package x")
-	policy, err := NewArtifactPolicy(root, dataDir, 0)
+	outside := t.TempDir()
+	writeTestFile(t, outside, "secret.txt", "outside content")
+	junctionPath := filepath.Join(root, "dirlink")
+	if err := os.Symlink(outside, junctionPath); err != nil {
+		t.Skipf("directory symlink not available: %v", err)
+	}
+	policy, err := NewArtifactPolicy(root, "", 0)
 	if err != nil {
 		t.Fatalf("new policy: %v", err)
 	}
-	if _, err := policy.CollectFile("test_result", "worker-data/state.json", nil); !errors.Is(err, ErrArtifactRejected) {
-		t.Fatalf("data-dir file was not rejected: %v", err)
+	if _, err := policy.CollectFile("test_result", "dirlink/secret.txt", nil); !errors.Is(err, ErrArtifactRejected) && !errors.Is(err, ErrArtifactChanged) {
+		t.Fatalf("directory symlink escape was not rejected: %v", err)
 	}
-	if _, err := policy.CollectFile("test_result", "src/code.go", nil); err != nil {
-		t.Fatalf("project file must still collect: %v", err)
+}
+
+// P3-13: DataDir 与 ProjectRoot 双向交叉必须在构造阶段拒绝（逐文件检查保留作纵深防御）。
+func TestArtifactPolicyRejectsDataDirCrossing(t *testing.T) {
+	// 方向 A：DataDir 在 ProjectRoot 内。
+	rootA := t.TempDir()
+	dataDirA := filepath.Join(rootA, "worker-data")
+	writeTestFile(t, rootA, "worker-data/state.json", "{}")
+	writeTestFile(t, rootA, "src/code.go", "package x")
+	if _, err := NewArtifactPolicy(rootA, dataDirA, 0); !errors.Is(err, ErrArtifactRejected) {
+		t.Fatalf("direction A (DataDir inside ProjectRoot) must fail at construction: %v", err)
+	}
+	// 方向 B：ProjectRoot 在 DataDir 内。
+	baseB := t.TempDir()
+	dataDirB := filepath.Join(baseB, "data")
+	rootB := filepath.Join(dataDirB, "project")
+	writeTestFile(t, baseB, "data/project/src/code.go", "package x")
+	writeTestFile(t, baseB, "data/secret.json", "{}")
+	if _, err := NewArtifactPolicy(rootB, dataDirB, 0); !errors.Is(err, ErrArtifactRejected) {
+		t.Fatalf("direction B (ProjectRoot inside DataDir) must fail at construction: %v", err)
+	}
+	// 两者相同也必须拒绝。
+	if _, err := NewArtifactPolicy(rootA, rootA, 0); !errors.Is(err, ErrArtifactRejected) {
+		t.Fatalf("identical DataDir/ProjectRoot must fail at construction: %v", err)
+	}
+	// 非交叉正常路径仍可构造与采集。
+	rootOK := t.TempDir()
+	dataOK := t.TempDir()
+	writeTestFile(t, rootOK, "src/code.go", "package x")
+	policyOK, err := NewArtifactPolicy(rootOK, dataOK, 0)
+	if err != nil {
+		t.Fatalf("non-overlapping policy must construct: %v", err)
+	}
+	if _, err := policyOK.CollectFile("test_result", "src/code.go", nil); err != nil {
+		t.Fatalf("non-overlapping project file must collect: %v", err)
 	}
 }
 

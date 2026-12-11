@@ -187,6 +187,31 @@ func TestSnapshotDeepCopiesTimePointers(t *testing.T) {
 	}
 }
 
+// P3-10：落盘失败时内存快照不得被更新为未持久化状态。
+func TestExecstatePersistFailureLeavesMemoryUnchanged(t *testing.T) {
+	manager, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := manager.BeginExecution("worker-1", "exec-1", "task-1", "D:/project"); err != nil {
+		t.Fatalf("BeginExecution: %v", err)
+	}
+	manager.persistHook = func() error { return errors.New("injected disk full") }
+	leaseExpiry := time.Now().UTC().Add(5 * time.Minute)
+	if err := manager.SetLeaseExpiresAt(leaseExpiry); !errors.Is(err, ErrPersistFailed) {
+		t.Fatalf("SetLeaseExpiresAt err = %v, want ErrPersistFailed", err)
+	}
+	if snapshot := manager.Snapshot(); snapshot.LeaseExpiresAt != nil {
+		t.Fatalf("memory must stay unchanged on persist failure, got lease %v", snapshot.LeaseExpiresAt)
+	}
+	if err := manager.EndExecution(); !errors.Is(err, ErrPersistFailed) {
+		t.Fatalf("EndExecution err = %v, want ErrPersistFailed", err)
+	}
+	if snapshot := manager.Snapshot(); !snapshot.Active() || snapshot.ExecutionID != "exec-1" {
+		t.Fatalf("active must remain after failed EndExecution, got %+v", snapshot)
+	}
+}
+
 func TestMarkRenewWithoutExecution(t *testing.T) {
 	manager, err := Open(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {

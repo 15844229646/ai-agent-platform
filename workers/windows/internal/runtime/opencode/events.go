@@ -61,8 +61,13 @@ type Request struct {
 	ProjectRoot string
 	Prompt      string
 	Model       string
-	Timeout     time.Duration
-	SessionID   string
+	// Deadline 是本次执行的绝对截止时间（不可延长）；准备阶段耗时计入该预算。
+	// 为零时回退到 Timeout 兼容语义：以 Run 调用时刻为起点计时。
+	Deadline time.Time
+	// Timeout 仅作 Deadline 为零时的兼容回退（相对时长，以 Run 调用时刻为起点）。
+	// Worker 主路径必须使用 Deadline，不得把启动瞬间计算的剩余租约填入此字段。
+	Timeout   time.Duration
+	SessionID string
 }
 
 // Result 是 Runner 的最终结果；进程、会话、工具结果分别保留。

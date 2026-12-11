@@ -11,11 +11,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/proc"
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/verify"
 )
 
@@ -263,7 +265,7 @@ func TestRunnerProcessFailure(t *testing.T) {
 
 func TestRunnerTimeout(t *testing.T) {
 	runner, request := newTestRunner(t, "sleep", nil)
-	request.Timeout = 200 * time.Millisecond
+	request.Timeout = 1200 * time.Millisecond
 	events, err := runner.Run(context.Background(), request)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -275,6 +277,315 @@ func TestRunnerTimeout(t *testing.T) {
 	}
 	if result.State != StateTimedOut || result.Outcome != OutcomeTimedOut {
 		t.Errorf("result = %+v", result)
+	}
+}
+
+// P3-01（第二轮）：绝对 Deadline 到期以 timeout 终止；已过期的 Deadline 在启动进程前拒绝。
+func TestRunnerAbsoluteDeadlineTimeout(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	request.Deadline = time.Now().UTC().Add(1200 * time.Millisecond)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateTimedOut || result.Outcome != OutcomeTimedOut {
+		t.Errorf("result = %+v, want timed_out", result)
+	}
+}
+
+func TestRunnerDeadlineIncludesPreparation(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	request.Deadline = time.Now().UTC().Add(-time.Second)
+	if _, err := runner.Run(context.Background(), request); err == nil {
+		t.Fatal("Run with past deadline must fail before starting process")
+	}
+	if state := runner.GetState(request.ExecutionID); state != "" {
+		t.Fatalf("state after deadline-expired Run = %q, want no run recorded", state)
+	}
+}
+
+// P3-11 fake 进程：Wait 永不返回、WaitDone 永不关闭，确定性复现 Close 后仍无法确认退出。
+type fakeManagedProcess struct {
+	waitDoneChannel chan struct{}
+	cancelCalls     atomic.Int32
+	closeCalls      atomic.Int32
+}
+
+func (fake *fakeManagedProcess) Wait(ctx context.Context) (proc.Result, error) {
+	<-fake.waitDoneChannel
+	return proc.Result{ExitCode: 0}, nil
+}
+func (fake *fakeManagedProcess) Cancel() error { fake.cancelCalls.Add(1); return nil }
+func (fake *fakeManagedProcess) Close() error  { fake.closeCalls.Add(1); return nil }
+func (fake *fakeManagedProcess) WaitDone() <-chan struct{} {
+	return fake.waitDoneChannel
+}
+
+func newQuarantineRunner(t *testing.T, fakeProcess *fakeManagedProcess) (*Runner, Request, *os.File, *os.File) {
+	t.Helper()
+	runner, request := newTestRunner(t, "normal", func(config *Config) { config.ExitWait = 50 * time.Millisecond })
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = fmt.Fprintln(stdoutWriter, `{"type":"text","timestamp":1796863400000,"sessionID":"ses_q","part":{"type":"text","text":"before quarantine"}}`)
+	}()
+	runner.startProcessHook = func(run *runState, req Request, projectRoot, version string) error {
+		run.mu.Lock()
+		run.process = fakeProcess
+		if err := run.setStateLocked(StateRunning); err != nil {
+			run.mu.Unlock()
+			return err
+		}
+		run.stdoutReader = stdoutReader
+		run.stderrReader = stderrReader
+		run.result = Result{ExecutionID: req.ExecutionID, TaskID: req.TaskID, OpenCodeVersion: version, StartedAt: time.Now().UTC()}
+		run.mu.Unlock()
+		parser := NewParser(runner.config.MaxLineBytes, runner.config.MaxPayloadBytes, runner.config.MaxOutputBytes)
+		run.readers.Add(2)
+		go runner.consumeParse(run, parser, stdoutReader, true)
+		go runner.consumeParse(run, parser, stderrReader, false)
+		return nil
+	}
+	t.Cleanup(func() { _ = stderrWriter.Close(); _ = stdoutWriter.Close() })
+	return runner, request, stdoutReader, stderrReader
+}
+
+func TestRunnerQuarantinedRetainsActiveID(t *testing.T) {
+	fakeProcess := &fakeManagedProcess{waitDoneChannel: make(chan struct{})}
+	runner, request, _, _ := newQuarantineRunner(t, fakeProcess)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// 消费初始事件后触发取消（reader 正在产生事件时进入 quarantine）。
+	select {
+	case <-events:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected initial event before cancel")
+	}
+	if err := runner.Cancel(request.ExecutionID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	// Collector 语义：events 在超时内被关闭，且无 send on closed channel panic（panic 即测试失败）。
+	eventsClosed := make(chan struct{})
+	go func() {
+		for range events {
+		}
+		close(eventsClosed)
+	}()
+	select {
+	case <-eventsClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("events must close after readers exit in quarantine")
+	}
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateQuarantined {
+		t.Fatalf("result state = %s, want quarantined", result.State)
+	}
+	runner.mu.Lock()
+	activeID := runner.activeID
+	quarantined := runner.quarantined
+	runner.mu.Unlock()
+	if activeID != request.ExecutionID {
+		t.Fatalf("activeID = %q, want retained %q", activeID, request.ExecutionID)
+	}
+	if !quarantined {
+		t.Fatal("runner.quarantined must be true")
+	}
+	if state := runner.GetState(request.ExecutionID); state != StateQuarantined {
+		t.Fatalf("GetState = %s, want quarantined", state)
+	}
+	if _, err := runner.Run(context.Background(), request); !errors.Is(err, ErrQuarantined) {
+		t.Fatalf("subsequent Run err = %v, want ErrQuarantined", err)
+	}
+	if fakeProcess.cancelCalls.Load() == 0 {
+		t.Fatal("fake process Cancel must be called")
+	}
+	if fakeProcess.closeCalls.Load() == 0 {
+		t.Fatal("fake process Close must be called")
+	}
+}
+
+func TestRunnerQuarantineAfterCloseTimeoutIsLabeled(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", func(config *Config) { config.ExitWait = 300 * time.Millisecond })
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	go func() {
+		for range events {
+		}
+	}()
+	_ = runner.Cancel(request.ExecutionID)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State == StateQuarantined {
+		t.Skipf("real process did not exit after Close within window (StateQuarantined); label path covered by fake test instead")
+	}
+	if result.State != StateCancelled && result.State != StateTimedOut && result.State != StateFailed {
+		t.Fatalf("confirmed-exit path must not be labeled quarantined, got %s (%+v)", result.State, result)
+	}
+}
+
+// P3-01-A（第四轮）版本探测假进程：可控不退出 / 正常退出 / 读取中被取消。
+type fakeProbeProcess struct {
+	waitDoneChannel chan struct{}
+	exitCode        int
+	cancelCalls     atomic.Int32
+	closeCalls      atomic.Int32
+}
+
+func (fake *fakeProbeProcess) Wait(ctx context.Context) (proc.Result, error) {
+	<-fake.waitDoneChannel
+	return proc.Result{ExitCode: fake.exitCode}, nil
+}
+func (fake *fakeProbeProcess) Cancel() error { fake.cancelCalls.Add(1); return nil }
+func (fake *fakeProbeProcess) Close() error  { fake.closeCalls.Add(1); return nil }
+func (fake *fakeProbeProcess) WaitDone() <-chan struct{} {
+	return fake.waitDoneChannel
+}
+
+func TestVersionProbeHungProcessReturnsWithinDeadline(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	fakeProcess := &fakeProbeProcess{waitDoneChannel: make(chan struct{})}
+	runner.startProbeHook = func() (managedProcess, *os.File, *os.File, error) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		// 持有写端不关闭：子进程“持续运行且不关闭 stdout”，ReadAll 无法自然结束。
+		go func() { <-fakeProcess.waitDoneChannel }()
+		return fakeProcess, reader, writer, nil
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer probeCancel()
+	startedAt := time.Now()
+	_, err := runner.probeVersion(probeCtx)
+	if err == nil {
+		t.Fatal("hung version probe must fail within deadline")
+	}
+	elapsed := time.Since(startedAt)
+	if elapsed > 8*time.Second {
+		t.Fatalf("probe took %s, deadline not bounded", elapsed)
+	}
+	if fakeProcess.cancelCalls.Load() == 0 && fakeProcess.closeCalls.Load() == 0 {
+		t.Fatal("probe process must receive Cancel or Close on deadline isolation")
+	}
+	if state := runner.GetState(request.ExecutionID); state != "" {
+		t.Fatalf("formal process must not start, state=%q", state)
+	}
+	// 清理：关闭 waitDone 让隔离 goroutine 可退出（测试结束不残留）。
+	close(fakeProcess.waitDoneChannel)
+}
+
+func TestVersionProbeNormalExitStillWorks(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("normal version probe must pass: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateSucceeded {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+}
+
+func TestVersionProbeDeadlineDuringReadIsDeterministic(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	fakeProcess := &fakeProbeProcess{waitDoneChannel: make(chan struct{})}
+	releaseRead := make(chan struct{})
+	runner.startProbeHook = func() (managedProcess, *os.File, *os.File, error) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		go func() {
+			<-releaseRead
+			close(fakeProcess.waitDoneChannel)
+			writer.Close()
+		}()
+		return fakeProcess, reader, writer, nil
+	}
+	request.Deadline = time.Now().UTC().Add(300 * time.Millisecond)
+	startedAt := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := runner.Run(context.Background(), request)
+		done <- runErr
+	}()
+	select {
+	case runErr := <-done:
+		if runErr == nil {
+			t.Fatal("deadline during probe read must return error")
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("Run must return within bound after deadline during read")
+	}
+	if time.Since(startedAt) > 8*time.Second {
+		t.Fatalf("elapsed %s exceeds bound", time.Since(startedAt))
+	}
+	close(releaseRead)
+}
+
+// P3-11-C（第四轮）Reader 持续阻塞：events 不得被提前关闭，且无 send-on-closed panic。
+func TestRunnerQuarantineReaderStuckKeepsEventsOpen(t *testing.T) {
+	fakeProcess := &fakeManagedProcess{waitDoneChannel: make(chan struct{})}
+	runner, request, stdoutReader, stderrReader := newQuarantineRunner(t, fakeProcess)
+	defer func() {
+		// 测试收尾：关闭读端与写端，释放阻塞的 Reader（隔离遗留的受控清理）。
+		_ = stdoutReader.Close()
+		_ = stderrReader.Close()
+		close(fakeProcess.waitDoneChannel)
+	}()
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case <-events:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected initial event before cancel")
+	}
+	if err := runner.Cancel(request.ExecutionID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateQuarantined {
+		t.Fatalf("state=%s, want quarantined", result.State)
+	}
+	// Reader 未在上限内退出时 events 应保持打开（不得强关）；短暂 drain 不应收到关闭。
+	select {
+	case _, open := <-events:
+		if !open {
+			t.Fatal("events closed while readers may still send (unsafe)")
+		}
+	case <-time.After(300 * time.Millisecond):
+	}
+	if state := runner.GetState(request.ExecutionID); state != StateQuarantined {
+		t.Fatalf("GetState=%s", state)
 	}
 }
 

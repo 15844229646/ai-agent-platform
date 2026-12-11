@@ -45,6 +45,16 @@ type runnerController interface {
 	Wait(ctx context.Context, executionID string) (opencode.Result, error)
 }
 
+// executionStateStore 是 run_loop 对本地执行状态的最小依赖；生产使用 *execstate.Manager，
+// 测试用可编程 stub 注入指定方法的持久化错误（必须走真实 runOnce 调用链）。
+type executionStateStore interface {
+	Snapshot() execstate.Snapshot
+	BeginExecution(workerID, executionID, taskID, projectRoot string) error
+	SetLeaseExpiresAt(at time.Time) error
+	UpdatePhase(phase string) error
+	EndExecution() error
+}
+
 type workerRuntime struct {
 	activeMu           sync.Mutex
 	activeRun          *executionRun
@@ -54,7 +64,7 @@ type workerRuntime struct {
 	collector          *results.Collector
 	uploader           *results.Uploader
 	store              *results.Store
-	state              *execstate.Manager
+	state              executionStateStore
 	workerID           string
 	logger             *slog.Logger
 	now                func() time.Time
@@ -76,6 +86,7 @@ const (
 	outcomeFail
 	outcomeRelease
 	outcomeLost
+	outcomeQuarantined
 )
 
 type executionRun struct {
@@ -89,8 +100,12 @@ type executionRun struct {
 
 	mu                     sync.Mutex
 	leaseExpires           time.Time
-	runDeadline            time.Time // RunTimeout 绝对截止（不随 Renew 延长）
+	renewInFlight          bool
+	renewPersistedLease    time.Time
+	leaseRenewed           chan struct{} // Renew 成功信号（缓冲 1，可合并；丢失的中间状态由 Timer 触发时全量重读兜底）
+	runDeadline            time.Time     // RunTimeout 绝对截止（不随 Renew 延长）
 	cancelFlag             bool
+	quarantinedFlag        bool
 	lostFlag               bool
 	renewErr               error
 	shutdownFlag           bool
@@ -98,6 +113,18 @@ type executionRun struct {
 	outcome                opencode.Result
 	outcomeSet             bool
 	consumeResult          *results.ConsumeResult
+}
+
+func (run *executionRun) markQuarantined() {
+	run.mu.Lock()
+	run.quarantinedFlag = true
+	run.mu.Unlock()
+}
+
+func (run *executionRun) isQuarantined() bool {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.quarantinedFlag
 }
 
 func (run *executionRun) markCancel() {
@@ -115,16 +142,90 @@ func (run *executionRun) markLost(reason error) {
 	run.mu.Unlock()
 }
 
+// tryMarkLostForExpiredLease 在锁内一次性完成「重读最新租约 → 判断是否越过租约截止 → 标记 LOST」。
+// Timer 触发时必须调用本函数重新决策（不能用触发瞬间的旧租约值），从而消除「Renew 与 Timer 同时发生」
+// 时把已成功续租的 execution 误标 LOST 的竞态；只有 min(abs, lease) 仍已到期且租约本身已到期才成立。
+func (run *executionRun) tryMarkLostForExpiredLease(now time.Time) bool {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.lostFlag {
+		return true
+	}
+	if run.renewInFlight {
+		return false
+	}
+	deadline := run.runDeadline
+	if !run.leaseExpires.IsZero() && (deadline.IsZero() || run.leaseExpires.Before(deadline)) {
+		deadline = run.leaseExpires
+	}
+	if deadline.IsZero() || now.Before(deadline) {
+		return false
+	}
+	if run.leaseExpires.IsZero() || deadline.Before(run.leaseExpires) {
+		// 到期的是 RunDeadline 绝对截止而非租约：不标记 LOST，Runner 内部 deadline 负责终止。
+		return false
+	}
+	run.lostFlag = true
+	run.renewErr = errors.New("lease expired locally")
+	return true
+}
+
 func (run *executionRun) markShutdown() {
 	run.mu.Lock()
 	run.shutdownFlag = true
 	run.mu.Unlock()
 }
 
-func (run *executionRun) setLease(expiresAt time.Time) {
+// beginRenewTransition marks hub-renewed lease transition in flight; timer must not judge LOST by old lease.
+func (run *executionRun) beginRenewTransition() bool {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.lostFlag {
+		return false
+	}
+	run.renewInFlight = true
+	return true
+}
+
+func (run *executionRun) commitRenewTransition(newExpiry time.Time) bool {
+	run.mu.Lock()
+	if run.lostFlag {
+		run.renewInFlight = false
+		run.mu.Unlock()
+		return false
+	}
+	run.renewInFlight = false
+	run.leaseExpires = newExpiry
+	run.renewPersistedLease = newExpiry
+	renewSignal := run.leaseRenewed
+	run.mu.Unlock()
+	if renewSignal != nil {
+		select {
+		case renewSignal <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+func (run *executionRun) abortRenewTransition() {
+	run.mu.Lock()
+	run.renewInFlight = false
+	run.mu.Unlock()
+}
+
+func (run *executionRun) setLease(expiresAt time.Time) (renewSignal chan struct{}) {
 	run.mu.Lock()
 	run.leaseExpires = expiresAt
+	renewSignal = run.leaseRenewed
 	run.mu.Unlock()
+	if renewSignal != nil {
+		select {
+		case renewSignal <- struct{}{}:
+		default:
+		}
+	}
+	return renewSignal
 }
 
 func (run *executionRun) flags() (cancelRequested, lost, shutdown bool) {
@@ -282,15 +383,21 @@ func (rt *workerRuntime) renewLoop(ctx context.Context, run *executionRun) {
 		}
 		newExpiry, err := rt.hub.Renew(ctx, run.executionID, run.claimToken)
 		if err == nil {
-			run.setLease(newExpiry)
+			// 同步边界：Hub 请求（无锁）→ beginRenewTransition（锁内标记在途，挡 Timer 按旧租约判 LOST）
+			// → 本地落盘（无锁）→ commitRenewTransition（锁内原子写入新租约并清在途）。
+			// 持久化失败：abort 后标记 LOST，不把未落盘新租约当作有效租约；LOST 后 commit 拒绝恢复。
+			if !run.beginRenewTransition() {
+				continue
+			}
 			if persistErr := rt.state.SetLeaseExpiresAt(newExpiry); persistErr != nil {
-				rt.latchStatePersistError(persistErr)
+				run.abortRenewTransition()
+				rt.latchStatePersistError(fmt.Errorf("persist renewed lease: %w", persistErr))
 				run.markLost(fmt.Errorf("persist renewed lease: %w", persistErr))
 				_ = rt.runner.Cancel(run.executionID)
 				return
 			}
-			if renewMarkErr := rt.state.MarkRenew(rt.now()); renewMarkErr != nil {
-				rt.logger.Warn("persist renew mark failed", "execution_id", run.executionID, "error", renewMarkErr)
+			if !run.commitRenewTransition(newExpiry) {
+				continue
 			}
 			continue
 		}
@@ -348,9 +455,19 @@ func (rt *workerRuntime) runOnce(ctx context.Context, claim *client.ClaimResult)
 		model:        model,
 		prompt:       prompt,
 		leaseExpires: claim.LeaseExpiresAt,
+		leaseRenewed: make(chan struct{}, 1),
 	}
 
 	if err := rt.state.BeginExecution(rt.workerID, executionID, taskID, validatedRoot); err != nil {
+		if errors.Is(err, execstate.ErrPersistFailed) {
+			// 持久化失败 ≠ 普通 busy：闩锁阻断后续 Claim，尝试安全 Release 当前 Claim，
+			// 绝不静默当作 busy 继续轮询。
+			rt.latchStatePersistError(fmt.Errorf("begin execution state: %w", err))
+			if releaseErr := rt.releaseClaim(ctx, claim, "state_persist_failed"); releaseErr != nil {
+				rt.logger.Warn("release after begin persist failure failed", "execution_id", executionID, "error", releaseErr)
+			}
+			return outcomeFail, opencode.Result{}, nil
+		}
 		rt.logger.Warn("local execution slot busy; releasing freshly claimed execution",
 			"execution_id", executionID, "task_id", taskID, "error", err)
 		if releaseErr := rt.releaseClaim(ctx, claim, "worker local slot busy"); releaseErr != nil {
@@ -358,20 +475,30 @@ func (rt *workerRuntime) runOnce(ctx context.Context, claim *client.ClaimResult)
 		}
 		return outcomeRelease, opencode.Result{}, nil
 	}
+	var quarantinedRun bool
 	defer func() {
+		if quarantinedRun || run.isQuarantined() {
+			// quarantine 终局：本地 Active 保留，不得清除（旧进程可能仍在，沿用 P3-12 人工恢复）。
+			rt.logger.Error("quarantined execution retained locally; manual recovery required before clearing state", "execution_id", executionID, "task_id", taskID, "worker_id", rt.workerID)
+			return
+		}
 		if endErr := rt.state.EndExecution(); endErr != nil {
 			rt.latchStatePersistError(fmt.Errorf("end execution state: %w", endErr))
 			rt.logger.Error("failed to clear local execution state; slot remains occupied", "execution_id", executionID, "error", endErr)
 		}
 	}()
 	if leaseErr := rt.state.SetLeaseExpiresAt(claim.LeaseExpiresAt); leaseErr != nil {
+		// Claim 租约未落盘：闩锁 + 不启动 Runner + 安全 Release；不得经 Flush 把根因伪装成 upload_incomplete。
 		rt.latchStatePersistError(fmt.Errorf("persist claim lease: %w", leaseErr))
-		return rt.finishExecution(ctx, run, opencode.Result{
+		if releaseErr := rt.releaseClaim(ctx, claim, "state_persist_failed: "+leaseErr.Error()); releaseErr != nil {
+			rt.logger.Warn("release after claim lease persist failure failed", "execution_id", executionID, "error", releaseErr)
+		}
+		return outcomeFail, opencode.Result{
 			ExecutionID: executionID, TaskID: taskID,
 			State: opencode.StateFailed, Outcome: opencode.OutcomeProcessError,
 			ErrorCode: "state_persist_failed", ErrorMessage: leaseErr.Error(),
 			StartedAt: rt.now(), EndedAt: rt.now(),
-		}, nil)
+		}, nil
 	}
 	rt.setActiveRun(run)
 	defer rt.clearActiveRun(run)
@@ -437,7 +564,19 @@ func (rt *workerRuntime) runOnce(ctx context.Context, claim *client.ClaimResult)
 		}
 		return outcomeRelease, opencode.Result{}, nil
 	}
-	_ = rt.state.UpdatePhase("running")
+	if phaseErr := rt.state.UpdatePhase("running"); phaseErr != nil {
+		// UpdatePhase 落盘失败不得被忽略：闩锁 + 不启动 Runner + 安全 Release，错误码保留 state_persist_failed。
+		rt.latchStatePersistError(fmt.Errorf("update phase running: %w", phaseErr))
+		if releaseErr := rt.releaseClaim(ctx, claim, "state_persist_failed: "+phaseErr.Error()); releaseErr != nil {
+			rt.logger.Warn("release after update phase failure failed", "execution_id", executionID, "error", releaseErr)
+		}
+		return outcomeFail, opencode.Result{
+			ExecutionID: executionID, TaskID: taskID,
+			State: opencode.StateFailed, Outcome: opencode.OutcomeProcessError,
+			ErrorCode: "state_persist_failed", ErrorMessage: phaseErr.Error(),
+			StartedAt: rt.now(), EndedAt: rt.now(),
+		}, nil
+	}
 	_ = rt.collector.RecordRuntimeState(executionID, "running")
 
 	now := rt.now()
@@ -479,7 +618,13 @@ func (rt *workerRuntime) runOnce(ctx context.Context, claim *client.ClaimResult)
 			<-renewDone
 		})
 	}
-	defer stopRenew()
+	// quarantine 终局需要续租存活：该分支返回时跳过 stopRenew（goroutine 由 Worker 存活期持有，
+	// 父 ctx 取消时随 renewCtx 结束）；其余路径由 stopRenew 收尾。
+	defer func() {
+		if !quarantinedRun {
+			stopRenew()
+		}
+	}()
 
 	effectiveRemain := time.Until(run.effectiveDeadline(rt.now()))
 	if effectiveRemain <= 0 {
@@ -492,13 +637,15 @@ func (rt *workerRuntime) runOnce(ctx context.Context, claim *client.ClaimResult)
 			StartedAt: now, EndedAt: now,
 		}, baseline)
 	}
+	// Runner 只接收不可延长的绝对 Deadline；动态租约由 renewLoop + waitForRunner 精确监控，
+	// 不再把启动瞬间的剩余租约作为固定 Timeout 下传（那会冻结在初始租约处）。
 	events, runErr := rt.runner.Run(runCtx, opencode.Request{
 		ExecutionID: executionID,
 		TaskID:      taskID,
 		ProjectRoot: validatedRoot,
 		Prompt:      prompt,
 		Model:       model,
-		Timeout:     effectiveRemain,
+		Deadline:    run.runDeadline,
 	})
 	if runErr != nil {
 		_ = rt.collector.RecordLog(executionID, "error", "runner start failed: "+runErr.Error())
@@ -521,15 +668,41 @@ func (rt *workerRuntime) runOnce(ctx context.Context, claim *client.ClaimResult)
 		rt.logger.Warn("wait runner failed", "execution_id", executionID, "error", waitErr)
 	}
 
-	consumeResult := <-consumeDone
-	run.mu.Lock()
-	run.consumeResult = consumeResult
-	run.mu.Unlock()
-	if consumeResult != nil && consumeResult.Dropped > 0 {
-		_ = rt.collector.RecordLog(executionID, "error",
-			fmt.Sprintf("collector dropped %d events (storage failure); results are incomplete", consumeResult.Dropped))
+	if result.State == opencode.StateQuarantined {
+		// 必须在等待 consumeDone 之前进入隔离终局：Reader 未退出时 events 保持打开，
+		// Collector.Consume 的 range 永不结束，无条件等待会让终局永不执行（第四轮 P3-11）。
+		// 此处不等待 consumeDone：该 goroutine 由 Runner 侧 Reader 退出后经 events 关闭自然结束；
+		// 若 Reader 隔离未退出则为明示遗留，不关闭仍有发送者的 events，不假装正常退出。
+		run.mu.Lock()
+		run.consumeResult = nil
+		run.mu.Unlock()
+	} else {
+		consumeResult := <-consumeDone
+		run.mu.Lock()
+		run.consumeResult = consumeResult
+		run.mu.Unlock()
+		if consumeResult != nil && consumeResult.Dropped > 0 {
+			_ = rt.collector.RecordLog(executionID, "error",
+				fmt.Sprintf("collector dropped %d events (storage failure); results are incomplete", consumeResult.Dropped))
+		}
 	}
 
+	if result.State == opencode.StateQuarantined {
+		// quarantine 独立终局：不结束 Hub execution、不 Flush、保留本地 Active 与 Runner 隔离状态；
+		// Worker 存活时继续 Renew 保活（防任务重分配），Renew 失败走既有 LOST 语义由 renewLoop 标记。
+		// 无 fencing token 时若续租失败且旧进程仍存活，仍存在任务被重新分配的窗口——明确记录，不伪造保证。
+		run.markQuarantined()
+		quarantinedRun = true
+		_ = rt.collector.RecordRuntimeResult(executionID, result)
+		_ = rt.collector.RecordLog(executionID, "error", "execution quarantined: process exit not confirmed; local active retained, hub lease kept by renew, manual recovery required")
+		if _, finalizeErr := rt.collector.Finalize(ctx, executionID, run.projectRoot, result, baseline, nil); finalizeErr != nil {
+			rt.logger.Warn("finalize quarantined execution failed", "execution_id", executionID, "error", finalizeErr)
+		}
+		rt.uploader.CancelExecution(executionID)
+		rt.logger.Error("execution quarantined; retaining local active and hub lease via renew (no fencing token: realloc risk remains if renew fails while old process lives)",
+			"execution_id", executionID, "task_id", taskID, "worker_id", rt.workerID)
+		return outcomeQuarantined, result, nil
+	}
 	_ = rt.collector.RecordRuntimeResult(executionID, result)
 	run.mu.Lock()
 	run.outcome = result
@@ -568,12 +741,32 @@ func (rt *workerRuntime) waitForRunner(ctx context.Context, run *executionRun) (
 		errCh <- err
 	}()
 
-	checkEvery := time.Duration(rt.config.LeaseRenewSeconds) * time.Second
+	// 精确截止监控：Timer 按当前 min(RunDeadline, Lease) 剩余时长等待；Renew 成功经信号通道通知重算。
+	// Timer 触发时不直接判定 LOST，而是锁内重读最新 leaseExpires 再决策，消除 Renew 与 Timer 并发竞态；
+	// 信号通道缓冲为 1 允许合并通知，合并窗口内 Timer 的全量重读兜底不丢失最新租约。
+	// 低频 ticker 仅兜底 lost/cancel/shutdown 标志，不再承担主要截止检测。
+	resetTimer := func(timer *time.Timer) {
+		remaining := time.Until(run.effectiveDeadline(rt.now()))
+		if remaining < 0 {
+			remaining = 0
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(remaining)
+	}
+	deadlineTimer := time.NewTimer(0)
+	resetTimer(deadlineTimer)
+	defer deadlineTimer.Stop()
+	checkEvery := 30 * time.Second
 	if rt.leaseCheckInterval > 0 {
 		checkEvery = rt.leaseCheckInterval
 	}
-	if checkEvery <= 0 || checkEvery > 5*time.Second {
-		checkEvery = 5 * time.Second
+	if checkEvery <= 0 {
+		checkEvery = 30 * time.Second
 	}
 	ticker := time.NewTicker(checkEvery)
 	defer ticker.Stop()
@@ -582,6 +775,17 @@ func (rt *workerRuntime) waitForRunner(ctx context.Context, run *executionRun) (
 		select {
 		case result := <-resultCh:
 			return result, <-errCh
+		case <-run.leaseRenewed:
+			if run.isLost() {
+				continue
+			}
+			resetTimer(deadlineTimer)
+		case <-deadlineTimer.C:
+			if run.tryMarkLostForExpiredLease(rt.now()) {
+				_ = rt.runner.Cancel(run.executionID)
+				continue
+			}
+			resetTimer(deadlineTimer)
 		case <-ticker.C:
 			if run.isLost() || run.isCancelRequested() {
 				_ = rt.runner.Cancel(run.executionID)
@@ -592,11 +796,7 @@ func (rt *workerRuntime) waitForRunner(ctx context.Context, run *executionRun) (
 				_ = rt.runner.Cancel(run.executionID)
 				continue
 			}
-			deadline := run.effectiveDeadline(rt.now())
-			if !deadline.IsZero() && !rt.now().Before(deadline) {
-				if lease := run.lease(); !lease.IsZero() && !deadline.Before(lease) {
-					run.markLost(errors.New("lease expired locally"))
-				}
+			if run.tryMarkLostForExpiredLease(rt.now()) {
 				_ = rt.runner.Cancel(run.executionID)
 				continue
 			}
@@ -898,8 +1098,9 @@ func buildRuntime(config Config, workerID string, hubClient hubExecutionClient, 
 }
 
 var (
-	_ hubExecutionClient = (*client.Client)(nil)
-	_ results.Reporter   = (*client.Client)(nil)
-	_ runnerController   = (*opencode.Runner)(nil)
-	_                    = security.Redact
+	_ executionStateStore = (*execstate.Manager)(nil)
+	_ hubExecutionClient  = (*client.Client)(nil)
+	_ results.Reporter    = (*client.Client)(nil)
+	_ runnerController    = (*opencode.Runner)(nil)
+	_                     = security.Redact
 )

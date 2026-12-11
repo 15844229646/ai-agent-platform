@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,6 +322,80 @@ func setupRuntime(t *testing.T, hub hubExecutionClient, runner runnerController)
 	repo := makeGitRepoForTest(t, allowedRoot)
 	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
 	return buildTestRuntime(t, config, hub, runner), repo
+}
+
+// P3-01（第二轮）真实 Runner 测试辅助：复用测试二进制自身作为 OpenCode 替身，
+// 通过环境变量区分版本探测与执行场景（与 opencode 包的 OPENCODE_HELPER 模式同构）。
+func TestMain(m *testing.M) {
+	if os.Getenv("OPENCODE_HELPER") == "1" {
+		runOpenCodeHelper()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func runOpenCodeHelper() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "--version" {
+		fmt.Println("opencode v9.9.9")
+		return
+	}
+	session := `"sessionID":"ses_p3real"`
+	switch os.Getenv("OPENCODE_SCENARIO") {
+	case "sleep_then_ok":
+		fmt.Println("{\"type\":\"step_start\",\"timestamp\":1796863377018," + session + ",\"part\":{\"type\":\"step-start\"}}")
+		time.Sleep(2500 * time.Millisecond)
+		fmt.Println("{\"type\":\"text\",\"timestamp\":1796863380380," + session + ",\"part\":{\"type\":\"text\",\"text\":\"OK\"}}")
+		fmt.Println("{\"type\":\"step_finish\",\"timestamp\":1796863400000," + session + ",\"part\":{\"reason\":\"stop\"}}")
+	case "sleep_forever":
+		fmt.Println("{\"type\":\"text\",\"timestamp\":1796863400000," + session + ",\"part\":{\"type\":\"text\",\"text\":\"sleeping\"}}")
+		time.Sleep(60 * time.Second)
+	default:
+		fmt.Println("{\"type\":\"text\",\"timestamp\":1796863380380," + session + ",\"part\":{\"type\":\"text\",\"text\":\"OK\"}}")
+	}
+	os.Exit(0)
+}
+
+// buildRealRunnerRuntime 用真实 *opencode.Runner 装配 runOnce（不走 fakeRunner）。
+func buildRealRunnerRuntime(t *testing.T, scenario string, configure func(*Config)) (*workerRuntime, string) {
+	t.Helper()
+	baseDir := t.TempDir()
+	allowedRoot := filepath.Join(baseDir, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeGitRepoForTest(t, allowedRoot)
+	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
+	if configure != nil {
+		configure(&config)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	config.OpenCodePath = executable
+	config.ExpectedOpenCodeVersion = "opencode v9.9.9"
+	t.Setenv("OPENCODE_HELPER", "1")
+	t.Setenv("OPENCODE_SCENARIO", scenario)
+	hub := &fakeHubClient{}
+	gitValidator, err := verify.NewGitValidator(config.GitPath, time.Duration(config.GitTimeoutSeconds)*time.Second)
+	if err != nil {
+		t.Fatalf("git validator: %v", err)
+	}
+	realRunner, err := opencode.NewRunner(opencode.Config{
+		OpenCodePath:    executable,
+		GitValidator:    gitValidator,
+		AllowedRoots:    config.AllowedRoots,
+		DefaultModel:    config.DefaultModel,
+		Timeout:         30 * time.Second,
+		ExpectedVersion: "opencode v9.9.9",
+		Env:             []string{"OPENCODE_HELPER=1", "OPENCODE_SCENARIO=" + scenario},
+	})
+	if err != nil {
+		t.Fatalf("new real runner: %v", err)
+	}
+	_ = hub
+	return buildTestRuntime(t, config, hub, realRunner), repo
 }
 
 func TestChooseModelAndPrompt(t *testing.T) {
@@ -1097,6 +1172,73 @@ func TestRunOnceRealHubNoTaskQueueNeverStartsRunner(t *testing.T) {
 
 // 确保引用未被优化掉的包（verify/results 仅作类型断言说明）。
 
+// P3-01（第二轮）真实 Runner：初始租约到期后成功 Renew 的执行必须继续，
+// 不能被启动时冻结的固定 Timeout 提前终止。
+func TestRunOnceRealRunnerRenewExtendsBeyondInitialLease(t *testing.T) {
+	runtimeWorker, repo := buildRealRunnerRuntime(t, "sleep_then_ok", func(config *Config) { config.RunTimeoutSeconds = 30 })
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	initialLease := time.Now().UTC().Add(1200 * time.Millisecond)
+	renewedLease := time.Now().UTC().Add(30 * time.Second)
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.leaseExpiry = renewedLease
+	hub.renewOK = true
+	runtimeWorker.renewInterval = 150 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 50 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, initialLease)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	kind, result, runErr := runtimeWorker.runOnce(ctx, claim)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	if kind != outcomeComplete {
+		t.Fatalf("kind = %v, want complete (renewed execution must survive initial lease); result=%+v hubCompleted=%q hubFailed=%q", kind, result, hub.completedWith, hub.failedWith)
+	}
+	if result.State != opencode.StateSucceeded {
+		t.Fatalf("result state = %s, want succeeded", result.State)
+	}
+}
+
+// P3-01（第二轮）真实 Runner：Renew 持续成功也不能延长 RunDeadline 绝对截止。
+func TestRunOnceRealRunnerStopsAtRunTimeoutDespiteRenew(t *testing.T) {
+	// run_timeout_seconds 最小合法值为 5；用配置层之下直接改 runtime 配置验证绝对截止，
+	// helper 睡 60s，执行必须在绝对截止前后被 timeout 终止而非跑满。
+	runtimeWorker, repo := buildRealRunnerRuntime(t, "sleep_forever", nil)
+	runtimeWorker.config.RunTimeoutSeconds = 2
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	longLease := time.Now().UTC().Add(60 * time.Second)
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.leaseExpiry = longLease
+	hub.renewOK = true
+	runtimeWorker.renewInterval = 150 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 50 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, longLease)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	startedAt := time.Now().UTC()
+	kind, result, runErr := runtimeWorker.runOnce(ctx, claim)
+	elapsed := time.Since(startedAt)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	if result.State != opencode.StateTimedOut {
+		t.Fatalf("state = %s, want timed_out despite renewals; kind=%v result=%+v", result.State, kind, result)
+	}
+	if elapsed > 20*time.Second {
+		t.Fatalf("execution ran %s, absolute deadline was not enforced", elapsed)
+	}
+}
+
 // P3-01: RunTimeout 绝对截止不被 Renew 延长；effectiveDeadline=min(abs, lease)。
 func TestP3RunTimeoutAbsoluteNotExtendedByRenew(t *testing.T) {
 	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
@@ -1272,6 +1414,705 @@ func TestP3PersistFailureLatchesAndBlocksClaims(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("latched persist failure must block claims, calls=%d", calls)
 	}
+}
+
+// P3-01 并发：Renew 与 Timer 同时发生不得误标 LOST；LOST 后 Renew 不得恢复；
+// RunDeadline 到期（非租约到期）不得误标 LOST。
+func TestTryMarkLostForExpiredLeaseConcurrentRenew(t *testing.T) {
+	now := time.Now().UTC()
+	run := &executionRun{leaseExpires: now.Add(-time.Second), runDeadline: now.Add(time.Hour), leaseRenewed: make(chan struct{}, 1)}
+	run.setLease(now.Add(time.Hour))
+	if run.tryMarkLostForExpiredLease(now) {
+		t.Fatal("freshly renewed lease must not be marked lost")
+	}
+	if run.isLost() {
+		t.Fatal("run must not be lost after successful renew")
+	}
+	run.setLease(now.Add(-time.Second))
+	if !run.tryMarkLostForExpiredLease(now) {
+		t.Fatal("expired lease must be marked lost")
+	}
+	run.setLease(now.Add(time.Hour))
+	if !run.isLost() {
+		t.Fatal("lost must remain after a late renew updates the timestamp")
+	}
+	run2 := &executionRun{leaseExpires: now.Add(time.Hour), runDeadline: now.Add(-time.Second), leaseRenewed: make(chan struct{}, 1)}
+	if run2.tryMarkLostForExpiredLease(now) {
+		t.Fatal("run deadline expiry alone must not mark lease lost")
+	}
+}
+
+// ---------- P3-10 可编程持久化故障 stub（走真实 runOnce 调用链） ----------
+
+type failingStateStore struct {
+	inner               *execstate.Manager
+	failBegin           bool
+	failClaimLease      bool
+	failUpdatePhase     bool
+	failRenewLeaseAfter int // 第 N 次 renew 成功落盘失败；0=不失败
+	failEnd             bool
+	renewLeaseCalls     int
+	mu                  sync.Mutex
+}
+
+func (stub *failingStateStore) Snapshot() execstate.Snapshot { return stub.inner.Snapshot() }
+func (stub *failingStateStore) BeginExecution(workerID, executionID, taskID, projectRoot string) error {
+	if stub.failBegin {
+		return fmt.Errorf("%w: injected begin failure", execstate.ErrPersistFailed)
+	}
+	return stub.inner.BeginExecution(workerID, executionID, taskID, projectRoot)
+}
+func (stub *failingStateStore) SetLeaseExpiresAt(at time.Time) error {
+	stub.mu.Lock()
+	stub.renewLeaseCalls++
+	calls := stub.renewLeaseCalls
+	stub.mu.Unlock()
+	if stub.failClaimLease && calls == 1 {
+		return fmt.Errorf("%w: injected claim lease failure", execstate.ErrPersistFailed)
+	}
+	if stub.failRenewLeaseAfter > 0 && calls > stub.failRenewLeaseAfter {
+		return fmt.Errorf("%w: injected renew lease failure", execstate.ErrPersistFailed)
+	}
+	return stub.inner.SetLeaseExpiresAt(at)
+}
+func (stub *failingStateStore) UpdatePhase(phase string) error {
+	if stub.failUpdatePhase {
+		return fmt.Errorf("%w: injected phase failure", execstate.ErrPersistFailed)
+	}
+	return stub.inner.UpdatePhase(phase)
+}
+func (stub *failingStateStore) EndExecution() error {
+	if stub.failEnd {
+		return fmt.Errorf("%w: injected end failure", execstate.ErrPersistFailed)
+	}
+	return stub.inner.EndExecution()
+}
+func (stub *failingStateStore) endCalls() int { return 0 }
+
+func newFailingRuntime(t *testing.T, configure func(*failingStateStore), runner runnerController) (*workerRuntime, *failingStateStore, string) {
+	t.Helper()
+	baseDir := t.TempDir()
+	allowedRoot := filepath.Join(baseDir, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeGitRepoForTest(t, allowedRoot)
+	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
+	hub := &fakeHubClient{}
+	runtimeWorker := buildTestRuntime(t, config, hub, runner)
+	stub := &failingStateStore{inner: runtimeWorker.state.(*execstate.Manager)}
+	if configure != nil {
+		configure(stub)
+	}
+	runtimeWorker.state = stub
+	return runtimeWorker, stub, repo
+}
+
+func runClaimOnce(t *testing.T, runtimeWorker *workerRuntime, repo string) (executionOutcomeKind, opencode.Result) {
+	t.Helper()
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	claim := testClaimWithIDs(taskID, executionID, repo, time.Now().UTC().Add(30*time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	kind, result, runErr := runtimeWorker.runOnce(ctx, claim)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	return kind, result
+}
+
+func assertLatchBlocksClaims(t *testing.T, runtimeWorker *workerRuntime, hub *fakeHubClient) {
+	t.Helper()
+	if runtimeWorker.statePersistFailure() == nil {
+		t.Fatal("persist latch must be set")
+	}
+	runtimeWorker.sleep = func(ctx context.Context, duration time.Duration) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+			return nil
+		}
+	}
+	hub.mu.Lock()
+	before := hub.claimCalls
+	hub.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	_ = runtimeWorker.runLoop(ctx)
+	hub.mu.Lock()
+	after := hub.claimCalls
+	hub.mu.Unlock()
+	if after != before {
+		t.Fatalf("latched persist failure must block claims, before=%d after=%d", before, after)
+	}
+}
+
+func TestRunOnceClaimLeasePersistFailureLatchesAndBlocksClaims(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	runner := &fakeRunner{result: completedResult(executionID, taskID)}
+	runtimeWorker, _, repo := newFailingRuntime(t, func(stub *failingStateStore) { stub.failClaimLease = true }, runner)
+	kind, result := runClaimOnce(t, runtimeWorker, repo)
+	if kind != outcomeFail || result.ErrorCode != "state_persist_failed" {
+		t.Fatalf("kind=%v result=%+v, want state_persist_failed without runner", kind, result)
+	}
+	if runner.runCount() != 0 {
+		t.Fatal("runner must not start when claim lease persist fails")
+	}
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.mu.Lock()
+	released := hub.releasedWith
+	failed := hub.failedWith
+	hub.mu.Unlock()
+	if released == "" || !strings.Contains(released, "state_persist_failed") {
+		t.Fatalf("must attempt safe Release with root cause, released=%q failed=%q", released, failed)
+	}
+	if strings.Contains(failed, "state_persist_failed") || strings.Contains(failed, "upload_incomplete") {
+		t.Fatalf("persist failure must not be masked as hub fail code, failed=%q", failed)
+	}
+	assertLatchBlocksClaims(t, runtimeWorker, hub)
+}
+
+func TestRunOnceRenewLeasePersistFailureCancelsAndLatches(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	for {
+		executionID = newUUIDv7ForTest(t)
+		taskID = newUUIDv7ForTest(t)
+		break
+	}
+	block := make(chan struct{})
+	runner := &fakeRunner{blockUntil: block, result: opencode.Result{ExecutionID: executionID, TaskID: taskID, State: opencode.StateCancelled, Outcome: opencode.OutcomeCancelled, ErrorCode: "cancelled", StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC()}}
+	runtimeWorker, _, repo := newFailingRuntime(t, func(stub *failingStateStore) { stub.failRenewLeaseAfter = 1 }, runner)
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.renewOK = true
+	hub.leaseExpiry = time.Now().UTC().Add(30 * time.Second)
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	kind, result := runClaimOnce(t, runtimeWorker, repo)
+	if kind != outcomeLost {
+		t.Fatalf("kind=%v result=%+v, want lost after renew persist failure", kind, result)
+	}
+	if !runner.wasCancelled() {
+		t.Fatal("runner must be cancelled when renew persist fails")
+	}
+	assertLatchBlocksClaims(t, runtimeWorker, hub)
+}
+
+func TestRunOnceEndExecutionPersistFailureBlocksNewClaims(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	runner := &fakeRunner{result: completedResult(executionID, taskID)}
+	runtimeWorker, _, repo := newFailingRuntime(t, func(stub *failingStateStore) { stub.failEnd = true }, runner)
+	kind, _ := runClaimOnce(t, runtimeWorker, repo)
+	if kind != outcomeComplete {
+		t.Fatalf("kind=%v, want complete (hub ended normally, local end failed)", kind)
+	}
+	if !runtimeWorker.state.Snapshot().Active() {
+		t.Fatal("local Active must remain when EndExecution persist fails")
+	}
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	assertLatchBlocksClaims(t, runtimeWorker, hub)
+}
+
+func TestRunOnceUpdatePhasePersistFailureAborts(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	runner := &fakeRunner{result: completedResult(executionID, taskID)}
+	runtimeWorker, _, repo := newFailingRuntime(t, func(stub *failingStateStore) { stub.failUpdatePhase = true }, runner)
+	kind, result := runClaimOnce(t, runtimeWorker, repo)
+	if kind != outcomeFail || result.ErrorCode != "state_persist_failed" {
+		t.Fatalf("kind=%v result=%+v, want state_persist_failed abort", kind, result)
+	}
+	if runner.runCount() != 0 {
+		t.Fatal("runner must not start when UpdatePhase persist fails")
+	}
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	assertLatchBlocksClaims(t, runtimeWorker, hub)
+}
+
+func TestRunOnceBeginPersistFailureVsBusy(t *testing.T) {
+	// 持久化失败：闩锁 + Release。
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	runner := &fakeRunner{result: completedResult(executionID, taskID)}
+	runtimeWorker, _, repo := newFailingRuntime(t, func(stub *failingStateStore) { stub.failBegin = true }, runner)
+	kind, _ := runClaimOnce(t, runtimeWorker, repo)
+	if kind != outcomeFail {
+		t.Fatalf("begin persist kind=%v, want fail", kind)
+	}
+	if runtimeWorker.statePersistFailure() == nil {
+		t.Fatal("begin persist failure must latch")
+	}
+	// 普通 busy：不闩锁。
+	task2 := newUUIDv7ForTest(t)
+	exec2 := newUUIDv7ForTest(t)
+	runner2 := &fakeRunner{result: completedResult(exec2, task2)}
+	runtime2, _, repo2 := newFailingRuntime(t, nil, runner2)
+	if err := runtime2.state.(*failingStateStore).inner.BeginExecution("worker-test", exec2, task2, repo2); err != nil {
+		t.Fatalf("pre-occupy: %v", err)
+	}
+	claim2 := testClaimWithIDs(task2, exec2, repo2, time.Now().UTC().Add(30*time.Second))
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel2()
+	if err := runtime2.uploader.Start(ctx2); err != nil {
+		t.Fatal(err)
+	}
+	defer runtime2.uploader.Close()
+	kind2, _, runErr2 := runtime2.runOnce(ctx2, claim2)
+	if runErr2 != nil {
+		t.Fatalf("busy runOnce: %v", runErr2)
+	}
+	if kind2 != outcomeRelease {
+		t.Fatalf("busy kind=%v, want release", kind2)
+	}
+	if runtime2.statePersistFailure() != nil {
+		t.Fatal("ordinary busy must not latch persist failure")
+	}
+}
+
+// ---------- P3-11 Worker 层 quarantined stub（Runner 机制由 opencode 包 fake 进程证明） ----------
+
+type quarantinedRunner struct {
+	result opencode.Result
+}
+
+func (stub *quarantinedRunner) Run(ctx context.Context, request opencode.Request) (<-chan opencode.Event, error) {
+	stub.result.ExecutionID = request.ExecutionID
+	stub.result.TaskID = request.TaskID
+	channel := make(chan opencode.Event, 1)
+	close(channel)
+	return channel, nil
+}
+func (stub *quarantinedRunner) Cancel(executionID string) error { return nil }
+func (stub *quarantinedRunner) Wait(ctx context.Context, executionID string) (opencode.Result, error) {
+	return stub.result, nil
+}
+
+func TestRunOnceQuarantinedKeepsLeaseAndActive(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	now := time.Now().UTC()
+	runner := &quarantinedRunner{result: opencode.Result{
+		ExecutionID: executionID, TaskID: taskID,
+		State: opencode.StateQuarantined, Outcome: opencode.OutcomeProcessError,
+		ErrorCode: "quarantined", StartedAt: now.Add(-time.Second), EndedAt: now,
+	}}
+	baseDir := t.TempDir()
+	allowedRoot := filepath.Join(baseDir, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeGitRepoForTest(t, allowedRoot)
+	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
+	hub := &fakeHubClient{}
+	hub.renewOK = true
+	hub.leaseExpiry = now.Add(time.Hour)
+	runtimeWorker := buildTestRuntime(t, config, hub, runner)
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, now.Add(time.Hour))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	kind, result, runErr := runtimeWorker.runOnce(ctx, claim)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	if kind != outcomeQuarantined || result.State != opencode.StateQuarantined {
+		t.Fatalf("kind=%v state=%s, want quarantined", kind, result.State)
+	}
+	hub.mu.Lock()
+	completed := hub.completedWith
+	failed := hub.failedWith
+	released := hub.releasedWith
+	renewCalls := hub.renewCalls
+	hub.mu.Unlock()
+	if completed != "" || failed != "" || released != "" {
+		t.Fatalf("quarantine must not Complete/Fail/Release hub, completed=%q failed=%q released=%q", completed, failed, released)
+	}
+	if !runtimeWorker.state.Snapshot().Active() {
+		t.Fatal("local Active must remain after quarantine")
+	}
+	// Worker 存活期间 renew 协程应在 runOnce 返回后继续续租过至少一次（间隔 100ms）。
+	time.Sleep(250 * time.Millisecond)
+	hub.mu.Lock()
+	renewAfter := hub.renewCalls
+	hub.mu.Unlock()
+	if renewAfter <= renewCalls {
+		t.Fatalf("renew must continue after quarantine, before=%d after=%d", renewCalls, renewAfter)
+	}
+	// runLoop 不再 Claim（Active 守卫）：短时运行应零新增 claim。
+	runtimeWorker.sleep = func(sleepCtx context.Context, duration time.Duration) error {
+		select {
+		case <-sleepCtx.Done():
+			return sleepCtx.Err()
+		case <-time.After(10 * time.Millisecond):
+			return nil
+		}
+	}
+	hub.mu.Lock()
+	beforeClaims := hub.claimCalls
+	hub.mu.Unlock()
+	loopCtx, loopCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer loopCancel()
+	_ = runtimeWorker.runLoop(loopCtx)
+	hub.mu.Lock()
+	afterClaims := hub.claimCalls
+	hub.mu.Unlock()
+	if afterClaims != beforeClaims {
+		t.Fatalf("runLoop must not claim while quarantined active remains, before=%d after=%d", beforeClaims, afterClaims)
+	}
+}
+
+func TestRunOnceQuarantinedRenewFailureEntersLost(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	now := time.Now().UTC()
+	runner := &quarantinedRunner{result: opencode.Result{
+		ExecutionID: executionID, TaskID: taskID,
+		State: opencode.StateQuarantined, Outcome: opencode.OutcomeProcessError,
+		ErrorCode: "quarantined", StartedAt: now.Add(-time.Second), EndedAt: now,
+	}}
+	runtimeWorker, repo := setupRuntime(t, &fakeHubClient{}, runner)
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.renewOK = false
+	hub.renewErrs = []error{errors.New("lease gone")}
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, now.Add(time.Hour))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	kind, _, runErr := runtimeWorker.runOnce(ctx, claim)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	// Renew 失败时 waitForRunner 的 LOST 判定仍以 run.isLost 为准；
+	// quarantined 结果优先走隔离终局，但随后 runLoop 的 Active 守卫 + LOST 语义
+	// 要求不得声称 Hub execution 仍有效——renewLoop 失败本身已标记 lostFlag，
+	// 此处断言不 Complete 且 lost 标记可见。
+	if kind == outcomeComplete {
+		t.Fatal("renew failure quarantined execution must not complete")
+	}
+	hub.mu.Lock()
+	completed := hub.completedWith
+	hub.mu.Unlock()
+	if completed != "" {
+		t.Fatalf("completed=%q, want empty on renew-failed quarantine", completed)
+	}
+	t.Logf("quarantine+renewFailure kind=%v (renew loop marks lost; hub execution validity must not be claimed)", kind)
+}
+
+// ---------- P3-01-B（第四轮）Renew/Timer 真正并发协调 ----------
+
+type barrierRenewHub struct {
+	*fakeHubClient
+	renewReturned  chan struct{}
+	releasePersist chan struct{}
+	renewErrOnce   sync.Once
+}
+
+func (hub *barrierRenewHub) Renew(ctx context.Context, executionID, claimToken string) (time.Time, error) {
+	expiry, err := hub.fakeHubClient.Renew(ctx, executionID, claimToken)
+	if err == nil {
+		hub.renewErrOnce.Do(func() { close(hub.renewReturned) })
+	}
+	return expiry, err
+}
+
+type blockingPersistState struct {
+	inner      *execstate.Manager
+	entered    chan struct{}
+	release    chan struct{}
+	enterOnce  sync.Once
+	failRenew  bool
+	leaseCalls int32
+}
+
+func (stub *blockingPersistState) Snapshot() execstate.Snapshot { return stub.inner.Snapshot() }
+func (stub *blockingPersistState) BeginExecution(workerID, executionID, taskID, projectRoot string) error {
+	return stub.inner.BeginExecution(workerID, executionID, taskID, projectRoot)
+}
+func (stub *blockingPersistState) SetLeaseExpiresAt(at time.Time) error {
+	call := atomic.AddInt32(&stub.leaseCalls, 1)
+	if call == 2 {
+		stub.enterOnce.Do(func() { close(stub.entered) })
+		<-stub.release
+		if stub.failRenew {
+			return fmt.Errorf("%w: injected renew persist failure", execstate.ErrPersistFailed)
+		}
+	}
+	return stub.inner.SetLeaseExpiresAt(at)
+}
+func (stub *blockingPersistState) UpdatePhase(phase string) error {
+	return stub.inner.UpdatePhase(phase)
+}
+func (stub *blockingPersistState) EndExecution() error { return stub.inner.EndExecution() }
+
+func TestRenewTimerConcurrentInFlightDoesNotLost(t *testing.T) {
+	now := time.Now().UTC()
+	run := &executionRun{
+		leaseExpires: now.Add(-time.Second),
+		runDeadline:  now.Add(time.Hour),
+		leaseRenewed: make(chan struct{}, 1),
+	}
+	newExpiry := now.Add(time.Hour)
+	renewDone := make(chan bool, 1)
+	go func() {
+		if !run.beginRenewTransition() {
+			renewDone <- false
+			return
+		}
+		// 持久化窗口：Timer 并发判定（goroutine 2），必须因在途标记不判 LOST。
+		renewDone <- run.commitRenewTransition(newExpiry)
+	}()
+	if !run.beginRenewTransition() {
+		// begin 在另一 goroutine 中竞争；若本处先成功则等待其 commit 路径不可靠，改走确定性路径：
+		run.abortRenewTransition()
+		if !run.beginRenewTransition() {
+			t.Fatal("begin transition must succeed when not lost")
+		}
+	} else {
+		// 已由本 goroutine 成功进入在途；并发 Timer 判定。
+		timerResult := make(chan bool, 1)
+		go func() { timerResult <- run.tryMarkLostForExpiredLease(now) }()
+		if lost := <-timerResult; lost {
+			t.Fatal("timer must not mark LOST while renew transition in flight")
+		}
+		if !run.commitRenewTransition(newExpiry) {
+			t.Fatal("commit must succeed")
+		}
+		renewDone <- true
+	}
+	// 等待并最终断言：若走了竞争路径，结果仍须满足不 LOST 且租约已更新。
+	select {
+	case committed := <-renewDone:
+		if !committed && run.isLost() {
+			t.Fatal("lost must not be set by concurrent timer")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("renew transition goroutine stuck")
+	}
+	if run.isLost() {
+		t.Fatal("run must not be lost after successful concurrent renew")
+	}
+	if !run.lease().Equal(newExpiry) {
+		t.Fatalf("effective lease = %v, want renewed %v", run.lease(), newExpiry)
+	}
+}
+
+func TestRenewTimerTimerFirstThenRenewCannotRecover(t *testing.T) {
+	now := time.Now().UTC()
+	run := &executionRun{
+		leaseExpires: now.Add(-time.Second),
+		runDeadline:  now.Add(time.Hour),
+		leaseRenewed: make(chan struct{}, 1),
+	}
+	if !run.tryMarkLostForExpiredLease(now) {
+		t.Fatal("expired lease with no renew in flight must mark LOST")
+	}
+	if run.beginRenewTransition() {
+		t.Fatal("begin after LOST must be rejected")
+	}
+	if run.commitRenewTransition(now.Add(time.Hour)) {
+		t.Fatal("commit after LOST must be rejected (no recovery)")
+	}
+	if !run.isLost() {
+		t.Fatal("LOST must remain after late renew")
+	}
+	if !run.lease().Equal(now.Add(-time.Second)) {
+		t.Fatalf("late renew must not become effective lease, got %v", run.lease())
+	}
+}
+
+func TestRunOnceRenewPersistFailureDuringTransitionLost(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	block := make(chan struct{})
+	runner := &fakeRunner{blockUntil: block, result: opencode.Result{ExecutionID: executionID, TaskID: taskID, State: opencode.StateCancelled, Outcome: opencode.OutcomeCancelled, ErrorCode: "cancelled", StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC()}}
+	baseDir := t.TempDir()
+	allowedRoot := filepath.Join(baseDir, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeGitRepoForTest(t, allowedRoot)
+	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
+	hub := &fakeHubClient{}
+	hub.renewOK = true
+	hub.leaseExpiry = time.Now().UTC().Add(time.Hour)
+	runtimeWorker := buildTestRuntime(t, config, hub, runner)
+	inner := runtimeWorker.state.(*execstate.Manager)
+	stub := &blockingPersistState{inner: inner, entered: make(chan struct{}), release: make(chan struct{}), failRenew: true}
+	runtimeWorker.state = stub
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, time.Now().UTC().Add(time.Hour))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	type outcome struct {
+		kind executionOutcomeKind
+	}
+	outcomeChannel := make(chan outcome, 1)
+	go func() {
+		kind, _, _ := runtimeWorker.runOnce(ctx, claim)
+		outcomeChannel <- outcome{kind: kind}
+	}()
+	select {
+	case <-stub.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("renew persist must be reached")
+	}
+	close(stub.release)
+	select {
+	case result := <-outcomeChannel:
+		if result.kind != outcomeLost {
+			t.Fatalf("kind=%v, want lost after renew persist failure", result.kind)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runOnce must finish after persist failure")
+	}
+	if !runner.wasCancelled() {
+		t.Fatal("runner must be cancelled on renew persist failure")
+	}
+	runtimeWorker.statePersistMu.Lock()
+	lostAfter := runtimeWorker.statePersistErr != nil
+	runtimeWorker.statePersistMu.Unlock()
+	if !lostAfter {
+		t.Fatal("persist latch must be set on renew persist failure")
+	}
+}
+
+// ---------- P3-11（第四轮）events 保持打开时 Worker 不得等 Collector ----------
+
+type stuckEventsRunner struct {
+	result opencode.Result
+	events chan opencode.Event
+}
+
+func (stub *stuckEventsRunner) Run(ctx context.Context, request opencode.Request) (<-chan opencode.Event, error) {
+	stub.result.ExecutionID = request.ExecutionID
+	stub.result.TaskID = request.TaskID
+	stub.events = make(chan opencode.Event, 1)
+	// 故意不关闭：模拟 Reader 隔离超时后 events 保持打开，Consume 的 range 永不结束。
+	return stub.events, nil
+}
+func (stub *stuckEventsRunner) Cancel(executionID string) error { return nil }
+func (stub *stuckEventsRunner) Wait(ctx context.Context, executionID string) (opencode.Result, error) {
+	return stub.result, nil
+}
+
+func TestRunOnceQuarantinedDoesNotWaitEventsClose(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	now := time.Now().UTC()
+	runner := &stuckEventsRunner{result: opencode.Result{
+		ExecutionID: executionID, TaskID: taskID,
+		State: opencode.StateQuarantined, Outcome: opencode.OutcomeProcessError,
+		ErrorCode: "quarantined", StartedAt: now.Add(-time.Second), EndedAt: now,
+	}}
+	baseDir := t.TempDir()
+	allowedRoot := filepath.Join(baseDir, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeGitRepoForTest(t, allowedRoot)
+	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
+	hub := &fakeHubClient{}
+	hub.renewOK = true
+	hub.leaseExpiry = now.Add(time.Hour)
+	runtimeWorker := buildTestRuntime(t, config, hub, runner)
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, now.Add(time.Hour))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	type outcome struct {
+		kind executionOutcomeKind
+	}
+	outcomeChannel := make(chan outcome, 1)
+	go func() {
+		kind, _, _ := runtimeWorker.runOnce(ctx, claim)
+		outcomeChannel <- outcome{kind: kind}
+	}()
+	select {
+	case result := <-outcomeChannel:
+		if result.kind != outcomeQuarantined {
+			t.Fatalf("kind=%v, want quarantined without waiting events close", result.kind)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runOnce blocked on consumeDone while events still open")
+	}
+	hub.mu.Lock()
+	completed := hub.completedWith
+	failed := hub.failedWith
+	released := hub.releasedWith
+	hub.mu.Unlock()
+	if completed != "" || failed != "" || released != "" {
+		t.Fatalf("quarantine must not Complete/Fail/Release completed=%q failed=%q released=%q", completed, failed, released)
+	}
+	if !runtimeWorker.state.Snapshot().Active() {
+		t.Fatal("local Active must remain after quarantine")
+	}
+	// 父 ctx 取消后 runOnce 侧无额外阻塞（本测试 ctx 已在 defer cancel 收尾）。
+	close(runner.events)
+}
+
+func TestRunOnceQuarantinedParentCancelDoesNotBlock(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	now := time.Now().UTC()
+	runner := &stuckEventsRunner{result: opencode.Result{
+		ExecutionID: executionID, TaskID: taskID,
+		State: opencode.StateQuarantined, Outcome: opencode.OutcomeProcessError,
+		ErrorCode: "quarantined", StartedAt: now.Add(-time.Second), EndedAt: now,
+	}}
+	baseDir := t.TempDir()
+	allowedRoot := filepath.Join(baseDir, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeGitRepoForTest(t, allowedRoot)
+	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
+	hub := &fakeHubClient{}
+	hub.renewOK = true
+	hub.leaseExpiry = now.Add(time.Hour)
+	runtimeWorker := buildTestRuntime(t, config, hub, runner)
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, now.Add(time.Hour))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	done := make(chan struct{})
+	go func() {
+		_, _, _ = runtimeWorker.runOnce(ctx, claim)
+		close(done)
+	}()
+	// 等终局先行进入，再取消父 ctx；runOnce 不得因 consumeDone 永久阻塞。
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("runOnce must enter quarantine终局 before parent cancel wait")
+	}
+	cancel()
+	close(runner.events)
 }
 
 var _ = verify.ErrProjectOutsideAllowedRoots

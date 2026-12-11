@@ -379,7 +379,9 @@ func commandRun(path string) error {
 		RuntimeVersion: version,
 		Logger:         logger,
 		OnSuccess: func(at time.Time) {
-			_ = state.MarkHeartbeat(at)
+			if heartbeatErr := state.MarkHeartbeat(at); heartbeatErr != nil {
+				logger.Warn("persist heartbeat time failed; local timestamp stale only, not latching claims", "worker_id", workerID, "error", heartbeatErr)
+			}
 		},
 	})
 	if err := heartbeatRunner.Start(ctx); err != nil {

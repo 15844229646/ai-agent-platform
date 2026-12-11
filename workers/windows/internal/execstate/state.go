@@ -16,6 +16,9 @@ import (
 // ErrActiveExecution 表示已有一个活动 Execution，不能开始第二个。
 var ErrActiveExecution = errors.New("worker already has an active execution")
 
+// ErrPersistFailed 表示本地状态未成功落盘；此时内存快照保持不变，调用方不得当作已持久化。
+var ErrPersistFailed = errors.New("worker state persist failed")
+
 // Snapshot 是可持久化的执行状态，不包含任何凭据。
 type Snapshot struct {
 	WorkerID        string     `json:"worker_id"`
@@ -39,6 +42,8 @@ type Manager struct {
 	mu   sync.Mutex
 	now  func() time.Time
 	data Snapshot
+	// persistHook 仅供包内测试注入落盘失败（生产为 nil），在改动内存前返回错误。
+	persistHook func() error
 }
 
 // Open 读取已有状态；文件不存在时返回空状态。
@@ -178,18 +183,23 @@ func (manager *Manager) EndExecution() error {
 }
 
 func (manager *Manager) persistLocked(next Snapshot) error {
+	if manager.persistHook != nil {
+		if hookErr := manager.persistHook(); hookErr != nil {
+			return fmt.Errorf("%w: injected persist failure: %v", ErrPersistFailed, hookErr)
+		}
+	}
 	raw, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode worker state: %w", err)
+		return fmt.Errorf("%w: encode worker state: %v", ErrPersistFailed, err)
 	}
 	directory := filepath.Dir(manager.path)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("create state directory: %w", err)
+		return fmt.Errorf("%w: create state directory: %v", ErrPersistFailed, err)
 	}
 	tempPath := manager.path + ".tmp"
 	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
-		return fmt.Errorf("create worker state temp file: %w", err)
+		return fmt.Errorf("%w: create worker state temp file: %v", ErrPersistFailed, err)
 	}
 	writeErr := writeAll(file, raw)
 	if writeErr == nil {
@@ -198,15 +208,15 @@ func (manager *Manager) persistLocked(next Snapshot) error {
 	closeErr := file.Close()
 	if writeErr != nil {
 		os.Remove(tempPath)
-		return fmt.Errorf("write worker state: %w", writeErr)
+		return fmt.Errorf("%w: write worker state: %v", ErrPersistFailed, writeErr)
 	}
 	if closeErr != nil {
 		os.Remove(tempPath)
-		return fmt.Errorf("close worker state: %w", closeErr)
+		return fmt.Errorf("%w: close worker state: %v", ErrPersistFailed, closeErr)
 	}
 	if err := os.Rename(tempPath, manager.path); err != nil {
 		os.Remove(tempPath)
-		return fmt.Errorf("replace worker state: %w", err)
+		return fmt.Errorf("%w: replace worker state: %v", ErrPersistFailed, err)
 	}
 	manager.data = next
 	return nil

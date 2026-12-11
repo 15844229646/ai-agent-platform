@@ -72,6 +72,15 @@ func NewArtifactPolicy(projectRoot, dataDir string, maxFileBytes int64) (*Artifa
 		if err != nil {
 			return nil, fmt.Errorf("resolve worker data directory: %w", err)
 		}
+		// 构造期双向拒绝交叉：DataDir 在 ProjectRoot 内、ProjectRoot 在 DataDir 内或两者相同，
+		// 都在启动期 Fail-Closed，而不是逐文件延迟才暴露；逐文件检查保留作纵深防御。
+		// TOCTOU 残余风险：ResolveRealPath 与后续 Open 之间父目录被替换的窗口只能缩小，
+		// SameFile + 读后复检不能宣称彻底消除，见 CollectFile 注释。
+		if security.PathWithinRoot(resolvedRoot, resolvedDataDir) ||
+			security.PathWithinRoot(resolvedDataDir, resolvedRoot) {
+			return nil, fmt.Errorf("%w: worker data directory %s overlaps project root %s",
+				ErrArtifactRejected, resolvedDataDir, resolvedRoot)
+		}
 	}
 	if maxFileBytes <= 0 || maxFileBytes > MaxArtifactFileBytes {
 		maxFileBytes = MaxArtifactFileBytes
