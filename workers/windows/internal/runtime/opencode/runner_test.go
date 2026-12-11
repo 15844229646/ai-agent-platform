@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -443,7 +444,7 @@ func TestRunnerQuarantineAfterCloseTimeoutIsLabeled(t *testing.T) {
 	}
 }
 
-// P3-01-A（第四轮）版本探测假进程：可控不退出 / 正常退出 / 读取中被取消。
+// P3-01-A（第五轮）版本探测假进程：Wait 阻塞到 waitDoneChannel 关闭，再返回指定退出码。
 type fakeProbeProcess struct {
 	waitDoneChannel chan struct{}
 	exitCode        int
@@ -461,17 +462,309 @@ func (fake *fakeProbeProcess) WaitDone() <-chan struct{} {
 	return fake.waitDoneChannel
 }
 
+// probeReadPipe 在 Read 读到 EOF 时关闭 eofReady，作为“读取已成功返回”的确定信号。
+type probeReadPipe struct {
+	reader   *os.File
+	eofOnce  sync.Once
+	eofReady chan struct{}
+}
+
+func newProbeReadPipe(t *testing.T) (*probeReadPipe, *os.File) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	return &probeReadPipe{reader: reader, eofReady: make(chan struct{})}, writer
+}
+
+func (pipe *probeReadPipe) Read(buffer []byte) (int, error) {
+	count, err := pipe.reader.Read(buffer)
+	if errors.Is(err, io.EOF) {
+		pipe.eofOnce.Do(func() { close(pipe.eofReady) })
+	}
+	return count, err
+}
+
+func (pipe *probeReadPipe) Close() error { return pipe.reader.Close() }
+
+// installInstantProbe 让版本探测立即以给定版本成功返回（进程已退出、读端已到 EOF）。
+func installInstantProbe(t *testing.T, runner *Runner, version string) {
+	t.Helper()
+	readPipe, writer := newProbeReadPipe(t)
+	if _, err := fmt.Fprintln(writer, version); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	close(exited)
+	runner.startProbeHook = func() (managedProcess, io.ReadCloser, error) {
+		return &fakeProbeProcess{waitDoneChannel: exited}, readPipe, nil
+	}
+}
+
+// A1（P3-01-A）：读已成功、Wait 在 deadline 之后才以 ExitCode=0 返回，探测不得返回成功版本。
+func TestVersionProbeSuccessAfterDeadlineNeverReturnsVersion(t *testing.T) {
+	runner, _ := newTestRunner(t, "normal", nil)
+	fakeProcess := &fakeProbeProcess{waitDoneChannel: make(chan struct{})}
+	readPipe, writer := newProbeReadPipe(t)
+	runner.startProbeHook = func() (managedProcess, io.ReadCloser, error) {
+		if _, err := fmt.Fprintln(writer, "opencode v9.9.9"); err != nil {
+			return nil, nil, err
+		}
+		if err := writer.Close(); err != nil {
+			return nil, nil, err
+		}
+		return fakeProcess, readPipe, nil
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer probeCancel()
+
+	type probeOutcome struct {
+		version string
+		err     error
+	}
+	outcomeChannel := make(chan probeOutcome, 1)
+	go func() {
+		version, err := runner.probeVersion(probeCtx)
+		outcomeChannel <- probeOutcome{version: version, err: err}
+	}()
+
+	// 确定性屏障：先确认读协程拿到完整输出。
+	select {
+	case <-readPipe.eofReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("version reader did not finish before deadline")
+	}
+	// deadline 到达后再让进程以 ExitCode=0 退出：退出码不得覆盖已到期的事实。
+	<-probeCtx.Done()
+	close(fakeProcess.waitDoneChannel)
+
+	var outcome probeOutcome
+	select {
+	case outcome = <-outcomeChannel:
+	case <-time.After(10 * time.Second):
+		t.Fatal("probeVersion did not return within bound")
+	}
+	if outcome.err == nil {
+		t.Fatal("probe must fail once deadline reached, even if the process exits 0 afterwards")
+	}
+	if outcome.version != "" {
+		t.Fatalf("probe version = %q, want empty after deadline", outcome.version)
+	}
+}
+
+// A2（P3-01-B）：ensureVersion 成功后 deadline 到达，Run 必须拒绝启动真实执行进程。
+func TestRunnerRejectsExecutionStartWhenDeadlinePassesAfterVersionProbe(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	installInstantProbe(t, runner, "opencode v9.9.9")
+	request.Deadline = time.Now().UTC().Add(1500 * time.Millisecond)
+
+	boundaryReached := make(chan struct{})
+	releaseBoundary := make(chan struct{})
+	runner.startBoundaryHook = func() {
+		close(boundaryReached)
+		<-releaseBoundary
+	}
+	var startCalls atomic.Int32
+	runner.startProcessHook = func(run *runState, req Request, projectRoot, version string) error {
+		startCalls.Add(1)
+		return nil
+	}
+
+	runErrors := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(context.Background(), request)
+		runErrors <- err
+	}()
+
+	select {
+	case <-boundaryReached:
+	case <-time.After(15 * time.Second):
+		t.Fatal("version probe boundary not reached; deadline consumed by preparation")
+	}
+	deadlineCtx, deadlineCancel := context.WithDeadline(context.Background(), request.Deadline)
+	defer deadlineCancel()
+	<-deadlineCtx.Done()
+	close(releaseBoundary)
+
+	var runErr error
+	select {
+	case runErr = <-runErrors:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after deadline")
+	}
+	if runErr == nil {
+		t.Fatal("Run must fail when deadline passes after version probe")
+	}
+	if startCalls.Load() != 0 {
+		t.Fatalf("execution process started %d times, want 0", startCalls.Load())
+	}
+	if version := runner.Version(); version != "opencode v9.9.9" {
+		t.Fatalf("version probe must succeed before deadline, got %q", version)
+	}
+}
+
+// A3（P3-01-B）：deadline 到达后 Run 返回错误，且不留下 activeID/runs/任何执行占用。
+func TestRunnerDeadlineAfterVersionProbeLeavesNoExecutionSlot(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	installInstantProbe(t, runner, "opencode v9.9.9")
+	request.Deadline = time.Now().UTC().Add(1500 * time.Millisecond)
+
+	boundaryReached := make(chan struct{})
+	releaseBoundary := make(chan struct{})
+	runner.startBoundaryHook = func() {
+		close(boundaryReached)
+		<-releaseBoundary
+	}
+	var startCalls atomic.Int32
+	runner.startProcessHook = func(run *runState, req Request, projectRoot, version string) error {
+		startCalls.Add(1)
+		return nil
+	}
+
+	runErrors := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(context.Background(), request)
+		runErrors <- err
+	}()
+
+	select {
+	case <-boundaryReached:
+	case <-time.After(15 * time.Second):
+		t.Fatal("version probe boundary not reached; deadline consumed by preparation")
+	}
+	deadlineCtx, deadlineCancel := context.WithDeadline(context.Background(), request.Deadline)
+	defer deadlineCancel()
+	<-deadlineCtx.Done()
+	close(releaseBoundary)
+
+	select {
+	case runErr := <-runErrors:
+		if runErr == nil {
+			t.Fatal("Run must fail when deadline passes after version probe")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after deadline")
+	}
+	runner.mu.Lock()
+	activeID := runner.activeID
+	runCount := len(runner.runs)
+	quarantined := runner.quarantined
+	runner.mu.Unlock()
+	if activeID != "" {
+		t.Fatalf("activeID = %q, want empty", activeID)
+	}
+	if runCount != 0 {
+		t.Fatalf("runner.runs has %d entries, want 0", runCount)
+	}
+	if quarantined {
+		t.Fatal("runner must not be quarantined by a rejected start")
+	}
+	if state := runner.GetState(request.ExecutionID); state != "" {
+		t.Fatalf("GetState = %q, want no run recorded", state)
+	}
+	if _, err := runner.Wait(context.Background(), request.ExecutionID); !errors.Is(err, ErrRunNotFound) {
+		t.Fatalf("Wait err = %v, want ErrRunNotFound", err)
+	}
+	if startCalls.Load() != 0 {
+		t.Fatalf("execution process started %d times, want 0", startCalls.Load())
+	}
+}
+
+// P3-01-B（第五次补充）：管道已建好但 proc.Start 之前 deadline 到达，不得拉起进程，且不遗留管道。
+func TestRunnerRejectsProcessLaunchWhenDeadlinePassesDuringPipeSetup(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	installInstantProbe(t, runner, "opencode v9.9.9")
+	request.Deadline = time.Now().UTC().Add(1500 * time.Millisecond)
+
+	pipeReady := make(chan struct{})
+	releasePipeline := make(chan struct{})
+	var pipes processPipes
+	runner.beforeProcessStartHook = func(created processPipes) {
+		pipes = created
+		close(pipeReady)
+		<-releasePipeline
+	}
+	var startCalls atomic.Int32
+	runner.procStartHook = func(command proc.Command) (*proc.Process, error) {
+		startCalls.Add(1)
+		return nil, errors.New("proc.Start must not be called after deadline")
+	}
+
+	runErrors := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(context.Background(), request)
+		runErrors <- err
+	}()
+
+	select {
+	case <-pipeReady:
+	case <-time.After(15 * time.Second):
+		t.Fatal("process start sync point not reached; deadline consumed by preparation")
+	}
+	deadlineCtx, deadlineCancel := context.WithDeadline(context.Background(), request.Deadline)
+	defer deadlineCancel()
+	<-deadlineCtx.Done()
+	close(releasePipeline)
+
+	var runErr error
+	select {
+	case runErr = <-runErrors:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after deadline during pipe setup")
+	}
+	if runErr == nil {
+		t.Fatal("Run must fail when deadline passes before proc.Start")
+	}
+	if !strings.Contains(runErr.Error(), "before process launch") {
+		t.Fatalf("run error = %v, want the pre-launch deadline rejection", runErr)
+	}
+	if startCalls.Load() != 0 {
+		t.Fatalf("proc.Start called %d times, want 0", startCalls.Load())
+	}
+	for name, endpoint := range map[string]*os.File{
+		"stdout reader": pipes.stdoutReader,
+		"stdout writer": pipes.stdoutWriter,
+		"stderr reader": pipes.stderrReader,
+		"stderr writer": pipes.stderrWriter,
+	} {
+		if endpoint == nil {
+			t.Fatalf("%s not captured by the sync point", name)
+		}
+		// Windows 上对已关闭管道取 Stat 会返回无效句柄错误，未关闭则成功。
+		if _, statErr := endpoint.Stat(); statErr == nil {
+			t.Fatalf("%s must be closed on the rejected launch", name)
+		}
+	}
+	runner.mu.Lock()
+	activeID := runner.activeID
+	runCount := len(runner.runs)
+	runner.mu.Unlock()
+	if activeID != "" {
+		t.Fatalf("activeID = %q, want empty", activeID)
+	}
+	if runCount != 0 {
+		t.Fatalf("runner.runs has %d entries, want 0", runCount)
+	}
+	if state := runner.GetState(request.ExecutionID); state != "" {
+		t.Fatalf("GetState = %q, want no run recorded", state)
+	}
+}
+
 func TestVersionProbeHungProcessReturnsWithinDeadline(t *testing.T) {
 	runner, request := newTestRunner(t, "normal", nil)
 	fakeProcess := &fakeProbeProcess{waitDoneChannel: make(chan struct{})}
-	runner.startProbeHook = func() (managedProcess, *os.File, *os.File, error) {
-		reader, writer, err := os.Pipe()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		// 持有写端不关闭：子进程“持续运行且不关闭 stdout”，ReadAll 无法自然结束。
-		go func() { <-fakeProcess.waitDoneChannel }()
-		return fakeProcess, reader, writer, nil
+	readPipe, writer := newProbeReadPipe(t)
+	runner.startProbeHook = func() (managedProcess, io.ReadCloser, error) {
+		// 写端保持打开：模拟子进程持续运行且不关闭 stdout，ReadAll 无法自然结束。
+		return fakeProcess, readPipe, nil
 	}
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer probeCancel()
@@ -490,7 +783,12 @@ func TestVersionProbeHungProcessReturnsWithinDeadline(t *testing.T) {
 	if state := runner.GetState(request.ExecutionID); state != "" {
 		t.Fatalf("formal process must not start, state=%q", state)
 	}
-	// 清理：关闭 waitDone 让隔离 goroutine 可退出（测试结束不残留）。
+	// 进程仍未退出：Wait 协程必须登记为隔离遗留，不得声称已回收。
+	if count := runner.probeLeftoverCount(); count < 1 {
+		t.Fatalf("probe leftovers = %d, want the blocked wait goroutine registered", count)
+	}
+	// 清理：关闭写端并释放退出信号，让隔离遗留的 Read/Wait 协程自然结束。
+	_ = writer.Close()
 	close(fakeProcess.waitDoneChannel)
 }
 
@@ -513,28 +811,20 @@ func TestVersionProbeNormalExitStillWorks(t *testing.T) {
 func TestVersionProbeDeadlineDuringReadIsDeterministic(t *testing.T) {
 	runner, request := newTestRunner(t, "normal", nil)
 	fakeProcess := &fakeProbeProcess{waitDoneChannel: make(chan struct{})}
-	releaseRead := make(chan struct{})
-	runner.startProbeHook = func() (managedProcess, *os.File, *os.File, error) {
-		reader, writer, err := os.Pipe()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		go func() {
-			<-releaseRead
-			close(fakeProcess.waitDoneChannel)
-			writer.Close()
-		}()
-		return fakeProcess, reader, writer, nil
+	readPipe, writer := newProbeReadPipe(t)
+	runner.startProbeHook = func() (managedProcess, io.ReadCloser, error) {
+		// 不写输出、不关写端：Read 只能被关闭读端打断。
+		return fakeProcess, readPipe, nil
 	}
 	request.Deadline = time.Now().UTC().Add(300 * time.Millisecond)
 	startedAt := time.Now()
-	done := make(chan error, 1)
+	runErrors := make(chan error, 1)
 	go func() {
 		_, runErr := runner.Run(context.Background(), request)
-		done <- runErr
+		runErrors <- runErr
 	}()
 	select {
-	case runErr := <-done:
+	case runErr := <-runErrors:
 		if runErr == nil {
 			t.Fatal("deadline during probe read must return error")
 		}
@@ -544,7 +834,9 @@ func TestVersionProbeDeadlineDuringReadIsDeterministic(t *testing.T) {
 	if time.Since(startedAt) > 8*time.Second {
 		t.Fatalf("elapsed %s exceeds bound", time.Since(startedAt))
 	}
-	close(releaseRead)
+	// 清理：释放隔离遗留的 Read/Wait 协程。
+	_ = writer.Close()
+	close(fakeProcess.waitDoneChannel)
 }
 
 // P3-11-C（第四轮）Reader 持续阻塞：events 不得被提前关闭，且无 send-on-closed panic。

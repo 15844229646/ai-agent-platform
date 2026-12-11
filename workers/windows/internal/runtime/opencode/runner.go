@@ -72,8 +72,27 @@ type Runner struct {
 
 	// startProcessHook 仅包内测试注入：替换真实进程启动；生产为 nil。
 	startProcessHook func(run *runState, request Request, projectRoot, version string) error
-	// startProbeHook 仅包内测试注入：替换版本探测进程启动；生产为 nil。
-	startProbeHook func() (managedProcess, *os.File, *os.File, error)
+	// startProbeHook 仅包内测试注入：替换版本探测进程启动，返回受管进程与读取端；生产为 nil。
+	startProbeHook func() (managedProcess, io.ReadCloser, error)
+	// startBoundaryHook 仅包内测试注入：版本探测成功后、执行启动边界检查前的同步点；生产为 nil。
+	startBoundaryHook func()
+	// beforeProcessStartHook 仅包内测试注入：管道与参数就绪、proc.Start 之前的同步点；生产为 nil。
+	beforeProcessStartHook func(pipes processPipes)
+	// procStartHook 仅包内测试注入：替换该次 proc.Start 调用，用于断言进程未被拉起；生产为 nil。
+	procStartHook func(proc.Command) (*proc.Process, error)
+
+	// probeLeftovers 登记版本探测到期后未在界限内退出的 Read/Wait 协程：
+	// 只登记与观察，任务迟到完成时自减，绝不当作已回收。
+	probeLeftoversMu sync.Mutex
+	probeLeftovers   int
+}
+
+// processPipes 是 proc.Start 之前已建好的四端管道；仅测试用于核对失败路径是否全部关闭。
+type processPipes struct {
+	stdoutReader *os.File
+	stdoutWriter *os.File
+	stderrReader *os.File
+	stderrWriter *os.File
 }
 
 // managedProcess 是 Runner 需要的最小进程能力（内部接口，测试可注入 fake）。
@@ -158,18 +177,16 @@ func (runner *Runner) Version() string {
 func (runner *Runner) Run(ctx context.Context, request Request) (<-chan Event, error) {
 	// 绝对截止在入口一次性固定：准备阶段（路径/Git/版本探测）与执行共用同一预算，
 	// 准备耗时不再被双算；Deadline 非零时 Timeout 仅为兼容回退，不得叠加延长。
-	var runCtx context.Context
-	var cancelRun context.CancelFunc
-	if !request.Deadline.IsZero() {
-		runCtx, cancelRun = context.WithDeadline(ctx, request.Deadline)
-	} else {
+	absoluteDeadline := request.Deadline
+	if absoluteDeadline.IsZero() {
 		timeout := request.Timeout
 		if timeout <= 0 {
 			timeout = runner.config.Timeout
 		}
-		runCtx, cancelRun = context.WithTimeout(ctx, timeout)
+		absoluteDeadline = time.Now().Add(timeout)
 	}
-	if err := runCtx.Err(); err != nil {
+	runCtx, cancelRun := context.WithDeadline(ctx, absoluteDeadline)
+	if err := deadlineReached(runCtx); err != nil {
 		cancelRun()
 		return nil, fmt.Errorf("execution deadline already reached before start: %w", err)
 	}
@@ -190,7 +207,7 @@ func (runner *Runner) Run(ctx context.Context, request Request) (<-chan Event, e
 		cancelRun()
 		return nil, err
 	}
-	if err := runCtx.Err(); err != nil {
+	if err := deadlineReached(runCtx); err != nil {
 		cancelRun()
 		return nil, fmt.Errorf("execution deadline reached during preparation: %w", err)
 	}
@@ -199,10 +216,24 @@ func (runner *Runner) Run(ctx context.Context, request Request) (<-chan Event, e
 		cancelRun()
 		return nil, err
 	}
+	// 版本探测可能耗尽全部预算：探测一返回就复查截止，不把已过期的预算带进执行阶段。
+	if err := deadlineReached(runCtx); err != nil {
+		cancelRun()
+		return nil, fmt.Errorf("execution deadline reached after version probe: %w", err)
+	}
 	if runner.config.ExpectedVersion != "" && version != strings.TrimSpace(runner.config.ExpectedVersion) {
 		cancelRun()
 		return nil, fmt.Errorf("%w: got %s, want %s",
 			ErrVersionMismatch, version, runner.config.ExpectedVersion)
+	}
+	if runner.startBoundaryHook != nil {
+		runner.startBoundaryHook()
+	}
+	// 启动边界：注册 activeID 与启动真实进程前的最后一道截止检查，
+	// 不通过就不得占用 activeID/runs，也不得启动 OpenCode。
+	if err := deadlineReached(runCtx); err != nil {
+		cancelRun()
+		return nil, fmt.Errorf("execution deadline reached before execution start: %w", err)
 	}
 	run := &runState{
 		executionID: request.ExecutionID,
@@ -232,6 +263,12 @@ func (runner *Runner) Run(ctx context.Context, request Request) (<-chan Event, e
 		runner.mu.Unlock()
 		cancelRun()
 		return nil, fmt.Errorf("%w: %s", ErrExecutionActive, runner.activeID)
+	}
+	// 锁内再确认一次：登记 activeID 与启动进程之间不允许越过过期截止。
+	if err := deadlineReached(runCtx); err != nil {
+		runner.mu.Unlock()
+		cancelRun()
+		return nil, fmt.Errorf("execution deadline reached before registering execution: %w", err)
 	}
 	runner.activeID = request.ExecutionID
 	runner.runs[request.ExecutionID] = run
@@ -338,6 +375,10 @@ func validateRequest(request *Request, defaultModel string) error {
 func (runner *Runner) startProcess(
 	run *runState, request Request, projectRoot, version string,
 ) error {
+	// 最后一道守卫：进程启动前截止已到，直接失败，不创建管道、不拉起 OpenCode。
+	if err := deadlineReached(run.ctx); err != nil {
+		return fmt.Errorf("execution deadline reached before process start: %w", err)
+	}
 	if runner.startProcessHook != nil {
 		return runner.startProcessHook(run, request, projectRoot, version)
 	}
@@ -356,7 +397,7 @@ func (runner *Runner) startProcess(
 		args = append(args, "--session", strings.TrimSpace(request.SessionID))
 	}
 	env := append(os.Environ(), runner.config.Env...)
-	process, err := proc.Start(proc.Command{
+	command := proc.Command{
 		Path:   runner.openCodePath,
 		Args:   args,
 		Dir:    projectRoot,
@@ -364,13 +405,37 @@ func (runner *Runner) startProcess(
 		Stdin:  strings.NewReader(""),
 		Stdout: stdoutWriter,
 		Stderr: stderrWriter,
-	})
-	stdoutWriter.Close()
-	stderrWriter.Close()
-	if err != nil {
+	}
+	if runner.beforeProcessStartHook != nil {
+		runner.beforeProcessStartHook(processPipes{
+			stdoutReader: stdoutReader,
+			stdoutWriter: stdoutWriter,
+			stderrReader: stderrReader,
+			stderrWriter: stderrWriter,
+		})
+	}
+	// 管道创建与参数组装同样消耗预算：proc.Start 之前最后确认一次，
+	// 过期就关闭全部端点，绝不拉起进程。
+	if err := deadlineReached(run.ctx); err != nil {
 		stdoutReader.Close()
 		stderrReader.Close()
-		return err
+		stdoutWriter.Close()
+		stderrWriter.Close()
+		return fmt.Errorf("execution deadline reached before process launch: %w", err)
+	}
+	var process *proc.Process
+	var startErr error
+	if runner.procStartHook != nil {
+		process, startErr = runner.procStartHook(command)
+	} else {
+		process, startErr = proc.Start(command)
+	}
+	stdoutWriter.Close()
+	stderrWriter.Close()
+	if startErr != nil {
+		stdoutReader.Close()
+		stderrReader.Close()
+		return startErr
 	}
 	run.mu.Lock()
 	run.process = process
@@ -719,139 +784,173 @@ func (runner *Runner) ensureVersion(ctx context.Context) (string, error) {
 	return version, nil
 }
 
-// probeVersionBounded 是版本探测的受管理生命周期：读 goroutine 与 Wait goroutine
-// 并发运行，probeCtx 到期时先 Cancel 进程、关闭读端打断 Read，再有界等待两者退出；
-// 不在不可取消的 io.ReadAll 上无限阻塞，也不遗留无人管理的 goroutine。
-// 若进程在界内仍未退出，只登记 WaitDone 隔离等待并返回错误，不假装已回收（Close 触发 KILL_ON_JOB_CLOSE 兜底）。
+// probeVersion 是版本探测的受管理生命周期：Read 与 Wait 两个协程各有完成信号，
+// probeCtx 到期时先 Cancel 进程、关闭读端打断 Read，再对两个任务分别有界等待。
+// 只要经过一次到期/取消，本次探测就不返回成功版本（即使进程最终以 ExitCode=0 退出）。
+// 超界仍未退出的协程登记为隔离遗留（Close 触发 KILL_ON_JOB_CLOSE 兜底），不假装已回收。
 func (runner *Runner) probeVersion(ctx context.Context) (string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, defaultVersionProbe)
 	defer cancel()
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		return "", fmt.Errorf("%w: create version pipe: %v", ErrOpenCodeUnavailable, err)
-	}
+
 	var process managedProcess
+	var reader io.ReadCloser
 	if runner.startProbeHook != nil {
-		hookProcess, hookReader, hookWriter, hookErr := runner.startProbeHook()
+		hookProcess, hookReader, hookErr := runner.startProbeHook()
 		if hookErr != nil {
-			writer.Close()
-			reader.Close()
 			return "", fmt.Errorf("%w: start version probe: %v", ErrOpenCodeUnavailable, hookErr)
 		}
-		process = hookProcess
-		if hookReader != nil {
-			reader = hookReader
+		if hookProcess == nil || hookReader == nil {
+			return "", fmt.Errorf("%w: version probe hook returned incomplete resources", ErrOpenCodeUnavailable)
 		}
-		if hookWriter != nil {
-			hookWriter.Close()
-		}
-		writer.Close()
+		process, reader = hookProcess, hookReader
 	} else {
+		pipeReader, pipeWriter, err := os.Pipe()
+		if err != nil {
+			return "", fmt.Errorf("%w: create version pipe: %v", ErrOpenCodeUnavailable, err)
+		}
 		realProcess, startErr := proc.Start(proc.Command{
 			Path:   runner.openCodePath,
 			Args:   []string{"--version"},
 			Dir:    os.TempDir(),
 			Env:    append(os.Environ(), runner.config.Env...),
-			Stdout: writer,
-			Stderr: writer,
+			Stdout: pipeWriter,
+			Stderr: pipeWriter,
 		})
-		writer.Close()
+		pipeWriter.Close()
 		if startErr != nil {
-			reader.Close()
+			pipeReader.Close()
 			return "", fmt.Errorf("%w: start version probe: %v", ErrOpenCodeUnavailable, startErr)
 		}
-		process = realProcess
+		process, reader = realProcess, pipeReader
 	}
 
 	type readOutcome struct {
 		output []byte
 		err    error
 	}
-	readDone := make(chan readOutcome, 1)
+	var readResult readOutcome
+	readDone := make(chan struct{})
 	go func() {
+		defer close(readDone)
 		outputBytes, readErr := io.ReadAll(io.LimitReader(reader, 4096))
-		readDone <- readOutcome{output: outputBytes, err: readErr}
+		readResult = readOutcome{output: outputBytes, err: readErr}
 	}()
+
 	type waitOutcome struct {
 		result proc.Result
 		err    error
 	}
-	waitDone := make(chan waitOutcome, 1)
+	var waitResult waitOutcome
+	waitDone := make(chan struct{})
 	go func() {
+		defer close(waitDone)
 		resultValue, waitErr := process.Wait(context.Background())
-		waitDone <- waitOutcome{result: resultValue, err: waitErr}
+		waitResult = waitOutcome{result: resultValue, err: waitErr}
 	}()
 
-	var output []byte
-	var readErr error
-	var result proc.Result
-	var waitErr error
+	// 读阶段：正常读完或 probeCtx 到期都必须给出结论；到期后先终止进程、关闭读端再有限等待。
+	readFinished := false
 	select {
-	case readResult := <-readDone:
-		output = readResult.output
-		readErr = readResult.err
+	case <-readDone:
+		readFinished = true
 	case <-probeCtx.Done():
 		_ = process.Cancel()
 		_ = reader.Close()
-		select {
-		case readResult := <-readDone:
-			output = readResult.output
-			readErr = readResult.err
-			if readErr == nil {
-				readErr = probeCtx.Err()
-			}
-		case <-time.After(2 * time.Second):
-			// 读端已被关闭仍无法返回：不无限等，返回错误；读 goroutine 为隔离遗留（见上方说明）。
-			_ = process.Close()
-			return "", fmt.Errorf("%w: version probe read exceeded deadline bound", ErrOpenCodeUnavailable)
-		}
+		readFinished = waitTaskDone(readDone, probeReaderDrain)
 	}
-	// 等待进程退出（有界）：ctx 已到期则先请求终止。
-	if probeCtx.Err() != nil {
-		_ = process.Cancel()
-	}
-	exitConfirmed := true
+
+	// 退出阶段：进程自然退出或 probeCtx 到期；到期后终止进程并在确认窗口内等待。
+	exitFinished := false
 	select {
-	case waitResult := <-waitDone:
-		result = waitResult.result
-		waitErr = waitResult.err
-	case <-time.After(2 * time.Second):
-		exitConfirmed = false
+	case <-waitDone:
+		exitFinished = true
+	case <-probeCtx.Done():
 		_ = process.Cancel()
-		select {
-		case waitResult := <-waitDone:
-			result = waitResult.result
-			waitErr = waitResult.err
-			exitConfirmed = true
-		case <-time.After(ExitConfirmBound):
-			// 隔离：进程可能仍在存活，Close 触发 KILL_ON_JOB_CLOSE 由系统兜底；登记迟到等待后退出。
-			_ = process.Close()
-			waitChan := process.WaitDone()
-			go func() {
-				if waitChan != nil {
-					<-waitChan
-				}
-			}()
-			return "", fmt.Errorf("%w: version probe process exit not confirmed within bound; isolated", ErrOpenCodeUnavailable)
-		}
+		exitFinished = waitTaskDone(waitDone, ExitConfirmBound)
+	}
+
+	var isolateNotes []string
+	if !readFinished {
+		runner.registerProbeLeftover(readDone)
+		isolateNotes = append(isolateNotes, "reader goroutine isolated")
+	}
+	if !exitFinished {
+		_ = process.Close()
+		runner.registerProbeLeftover(waitDone)
+		isolateNotes = append(isolateNotes, "wait goroutine isolated")
 	}
 	_ = reader.Close()
 	_ = process.Close()
-	if !exitConfirmed {
+
+	// 成功判定前先看截止：上下文已到期/取消时，退出码为 0 也不能覆盖该事实。
+	if err := deadlineReached(probeCtx); err != nil {
+		return "", fmt.Errorf("%w: version probe deadline reached (%v)", ErrOpenCodeUnavailable, err)
+	}
+	if !readFinished || !exitFinished {
+		return "", fmt.Errorf("%w: version probe tasks did not exit within bound: %s",
+			ErrOpenCodeUnavailable, strings.Join(isolateNotes, "; "))
+	}
+	if readResult.err != nil || waitResult.err != nil || waitResult.result.ExitCode != 0 {
 		return "", fmt.Errorf("%w: version probe failed", ErrOpenCodeUnavailable)
 	}
-	if readErr != nil || waitErr != nil || result.ExitCode != 0 {
-		return "", fmt.Errorf("%w: version probe failed", ErrOpenCodeUnavailable)
-	}
-	version := firstNonEmptyLine(string(output))
+	version := firstNonEmptyLine(string(readResult.output))
 	if version == "" {
 		return "", fmt.Errorf("%w: version output is empty", ErrOpenCodeUnavailable)
 	}
 	return version, nil
 }
 
+// deadlineReached 返回截止错误：context 定时器的触发可能略晚于墙钟，
+// 因此除 ctx.Err() 外还比较固定截止时间，过期即拒绝继续。
+func deadlineReached(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// waitTaskDone 在有界时间内等待任务完成信号，返回是否按时完成。
+func waitTaskDone(done <-chan struct{}, bound time.Duration) bool {
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// registerProbeLeftover 登记一个未在界限内退出的探测协程，迟到完成时自动注销。
+// 登记只让遗留可见，不代表已回收，也不阻塞调用方。
+func (runner *Runner) registerProbeLeftover(done <-chan struct{}) {
+	runner.probeLeftoversMu.Lock()
+	runner.probeLeftovers++
+	runner.probeLeftoversMu.Unlock()
+	go func() {
+		<-done
+		runner.probeLeftoversMu.Lock()
+		runner.probeLeftovers--
+		runner.probeLeftoversMu.Unlock()
+	}()
+}
+
+// probeLeftoverCount 返回当前仍未完成的探测遗留协程数，供包内测试与诊断使用。
+func (runner *Runner) probeLeftoverCount() int {
+	runner.probeLeftoversMu.Lock()
+	defer runner.probeLeftoversMu.Unlock()
+	return runner.probeLeftovers
+}
+
 // ExitConfirmBound 是版本探测/隔离路径确认进程退出的上限（与 Reader 等待上限同级）。
-const ExitConfirmBound = 2 * time.Second
+const (
+	ExitConfirmBound = 2 * time.Second
+	// probeReaderDrain 是关闭读端后等待 Read 协程退出的上限。
+	probeReaderDrain = 2 * time.Second
+)
 
 func resolveOpenCodePath(path string) (string, error) {
 	trimmed := strings.TrimSpace(path)
