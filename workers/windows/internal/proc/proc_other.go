@@ -113,6 +113,9 @@ func (process *Process) ExitCode() int {
 	return process.result.ExitCode
 }
 
+// WaitDone 返回进程已退出的信号通道（cmd.Wait 完成时关闭）。
+func (process *Process) WaitDone() <-chan struct{} { return process.waitDone }
+
 // State 返回状态。
 func (process *Process) State() State {
 	process.mu.Lock()
