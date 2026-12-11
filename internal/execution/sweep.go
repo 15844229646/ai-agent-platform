@@ -331,12 +331,17 @@ func markExecutionApprovalsUnknown(ctx context.Context, tx *sql.Tx, executionID 
 	return nil
 }
 
-// hasUnconfirmedApprovedApproval 判断该轮是否存在已批准但未确认送达的审批（探测不带 reply_status=”，unknown 后仍算未确认）。
+// hasUnconfirmedApprovedApproval 判断该轮是否存在「已批准但外部操作结果未得到可信确认」的审批。
+// Hub 目前没有任何可信的工具执行结果证据：reply_status='once' 只证明 Worker 自报已把
+// permission reply 发给 OpenCode（至多送达，不等于工具已执行）；tool_outcome 只存在于
+// Worker 自报的审计 details 里，不落列、不可独立核验。因此只要存在 approved 审批
+// 就算未确认、必须 Fail-Closed（U2），不按 reply_status 收窄——连库中异常组合
+// approved+reject 也不放行（应用矩阵禁止该组合，探测不依赖矩阵正确性）。
 func hasUnconfirmedApprovedApproval(ctx context.Context, tx *sql.Tx, executionID string) (bool, error) {
 	var count int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM task_approvals
-		 WHERE execution_id = ? AND status = 'approved' AND reply_confirmed_at IS NULL`,
+		 WHERE execution_id = ? AND status = 'approved'`,
 		executionID).Scan(&count); err != nil {
 		return false, fmt.Errorf("probe unconfirmed approved approvals for execution %s: %w", executionID, err)
 	}

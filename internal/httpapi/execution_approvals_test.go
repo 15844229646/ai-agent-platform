@@ -268,8 +268,15 @@ func TestApprovalListPaginationAndFiltersHTTP(t *testing.T) {
 	env := newAPIEnv(t)
 	projectID, taskID, executionID := env.setupClaimedExecution(t, "approval-list")
 	for index := 0; index < 4; index++ {
-		env.createApprovalHTTP(t, projectID, taskID, executionID,
-			validApprovalBody(map[string]any{"action": fmt.Sprintf("action-%d", index)}))
+		created := decodeApproval(t, env.createApprovalHTTP(t, projectID, taskID, executionID,
+			validApprovalBody(map[string]any{"action": fmt.Sprintf("action-%d", index)})))
+		// P2 single-pending guard: decide before next create; keep all as approved rows for pagination/filter checks below adjusted.
+		decision := env.do(t, http.MethodPost,
+			approvalPath(projectID, taskID, executionID, created.ID)+"/decision",
+			map[string]any{"decision": "approved"})
+		if decision.Code != http.StatusOK {
+			t.Fatalf("decide %d status = %d, body = %s", index, decision.Code, decision.Body.String())
+		}
 	}
 	basePath := approvalsPath(projectID, taskID, executionID)
 
@@ -289,8 +296,8 @@ func TestApprovalListPaginationAndFiltersHTTP(t *testing.T) {
 	}
 
 	statusList := decodeApprovalList(t, env.do(t, http.MethodGet, basePath+"?status=pending", nil))
-	if statusList.Total != 4 {
-		t.Errorf("pending total = %d", statusList.Total)
+	if statusList.Total != 0 {
+		t.Errorf("pending total = %d, want 0 (all decided approved)", statusList.Total)
 	}
 
 	invalidQueries := []string{"?status=deleted", "?limit=0", "?limit=-1", "?limit=abc", "?offset=abc"}

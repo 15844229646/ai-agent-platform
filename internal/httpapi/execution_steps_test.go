@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
 )
 
 type stepPayload struct {
@@ -66,6 +67,11 @@ func (env *apiEnv) setupClaimedExecution(
 	}
 	if claim.TaskID != created.ID {
 		t.Fatalf("claimed %s, want %s", claim.TaskID, created.ID)
+	}
+	// P2: approvals require running; advance claimed -> running.
+	if err := env.execution.MarkRunning(t.Context(), claim.TaskID, claim.ExecutionID,
+		execution.HashClaimToken(claim.ClaimToken)); err != nil {
+		t.Fatalf("mark running: %v", err)
 	}
 	return project.ID, created.ID, claim.ExecutionID
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/acmpjob/ai-agent-platform/internal/domain"
 	"github.com/acmpjob/ai-agent-platform/internal/execution"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
 )
 
 func (env *testEnv) auditCount(t *testing.T, action, targetID string) int {
@@ -45,6 +46,11 @@ func (env *testEnv) claimedExecution(
 	}
 	if claim.TaskID != created.TaskID {
 		t.Fatalf("claimed %s, want %s", claim.TaskID, created.TaskID)
+	}
+	// P2: approvals require running; advance claimed -> running so create/decide wiring can flow.
+	if err := env.service.MarkRunning(context.Background(), claim.TaskID, claim.ExecutionID,
+		execution.HashClaimToken(claim.ClaimToken)); err != nil {
+		t.Fatalf("mark running %s: %v", title, err)
 	}
 	return claim, created.TaskID
 }
@@ -443,13 +449,10 @@ func TestExecutionEndCancelsPendingApprovals(t *testing.T) {
 		execution.CreateApprovalInput{Action: "shell: git push"})
 
 	tokenHash := execution.HashClaimToken(claim.ClaimToken)
-	if err := env.service.MarkRunning(
-		ctx, taskID, claim.ExecutionID, tokenHash); err != nil {
-		t.Fatalf("mark running: %v", err)
-	}
-	if err := env.service.CompleteExecution(
-		ctx, taskID, claim.ExecutionID, tokenHash, "done"); err != nil {
-		t.Fatalf("complete execution: %v", err)
+	// P2: approval moved task to waiting_approval; Release is the allowed end path from there.
+	if err := env.service.ReleaseExecution(
+		ctx, taskID, claim.ExecutionID, tokenHash, "worker_shutdown"); err != nil {
+		t.Fatalf("release execution: %v", err)
 	}
 
 	if _, err := env.service.DecideApproval(
@@ -536,10 +539,21 @@ func TestListAndGetApprovals(t *testing.T) {
 	claim, taskID := env.claimedExecution(t, "approval-list")
 
 	baseTime := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
+	// P2 single-pending guard: decide each before creating next so list holds three rows.
 	first := env.mustCreateApproval(t, taskID, claim.ExecutionID,
 		execution.CreateApprovalInput{Action: "first"})
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, first.ID,
+		"approved", "user:local", ""); err != nil {
+		t.Fatalf("decide first: %v", err)
+	}
 	second := env.mustCreateApproval(t, taskID, claim.ExecutionID,
 		execution.CreateApprovalInput{Action: "second"})
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, second.ID,
+		"approved", "user:local", ""); err != nil {
+		t.Fatalf("decide second: %v", err)
+	}
 	third := env.mustCreateApproval(t, taskID, claim.ExecutionID,
 		execution.CreateApprovalInput{Action: "third"})
 
@@ -590,8 +604,8 @@ func TestListAndGetApprovals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approved list: %v", err)
 	}
-	if approvedList.Total != 1 || approvedList.Items[0].ID != third.ID {
-		t.Errorf("approved list = %+v", approvedList)
+	if approvedList.Total != 3 {
+		t.Errorf("approved list total = %d, want 3 (first/second approved to satisfy single-pending guard)", approvedList.Total)
 	}
 	if _, err := env.service.ListApprovals(
 		ctx, env.projectID, taskID, claim.ExecutionID, "deleted", 50, 0); !errors.Is(err, execution.ErrInvalidApprovalInput) {
@@ -621,29 +635,38 @@ func TestListAndGetApprovals(t *testing.T) {
 		t.Fatalf("missing execution = %v", err)
 	}
 
-	// 另一个 execution 的审批不能通过本 execution 读取
+	// 另一个 execution 的审批不能通过本 execution 读取。
+	// U2: first/second 是 approved，reply once 只证明送达自报、不是工具结果确认，
+	// release 在本轮次有 approved 时必然 Fail-Closed 落 failed，任务不能再被重新领取。
+	// 故跨轮次隔离改用同任务新行：直接向库插入另一 execution 的已有轮次不可行（需真实 claim），
+	// 改建第二个任务走完整 claim 流程验证隔离，不复用已终态任务。
 	if err := env.service.ReleaseExecution(
 		ctx, taskID, claim.ExecutionID,
 		execution.HashClaimToken(claim.ClaimToken), "worker_shutdown"); err != nil {
 		t.Fatalf("release execution: %v", err)
 	}
-	secondClaim, err := env.service.Claim(ctx, "agent-1", nil)
-	if err != nil {
-		t.Fatalf("re-claim: %v", err)
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task after release with approved = %s, want failed (U2 fail-closed)", got)
 	}
-	otherExecutionApproval := env.mustCreateApproval(t, taskID, secondClaim.ExecutionID,
+	firstClaim := claim
+	firstTaskID := taskID
+	secondClaim, secondTaskID := env.claimedExecution(t, "approval-list-other")
+	otherExecutionApproval := env.mustCreateApproval(t, secondTaskID, secondClaim.ExecutionID,
 		execution.CreateApprovalInput{Action: "other execution"})
 
+	// execution 与 task 不匹配时 Scope 在审批查找前拒绝，错误为 ErrExecutionNotFound；
+	// 同 task 同 execution 查不到该审批才是 ErrApprovalNotFound。两层都不泄漏跨轮次数据。
 	if _, err := env.service.GetApproval(
-		ctx, env.projectID, taskID, claim.ExecutionID, otherExecutionApproval.ID); !errors.Is(err, execution.ErrApprovalNotFound) {
-		t.Fatalf("cross-execution approval = %v, want ErrApprovalNotFound", err)
+		ctx, env.projectID, secondTaskID, firstClaim.ExecutionID, otherExecutionApproval.ID); !errors.Is(err, execution.ErrExecutionNotFound) {
+		t.Fatalf("cross-task execution approval = %v, want ErrExecutionNotFound", err)
 	}
 	if _, err := env.service.GetApproval(
-		ctx, env.projectID, taskID, secondClaim.ExecutionID, otherExecutionApproval.ID); err != nil {
+		ctx, env.projectID, secondTaskID, secondClaim.ExecutionID, otherExecutionApproval.ID); err != nil {
 		t.Fatalf("own approval must be readable: %v", err)
 	}
+	_ = firstTaskID
 	secondList, err := env.service.ListApprovals(
-		ctx, env.projectID, taskID, secondClaim.ExecutionID, "", 50, 0)
+		ctx, env.projectID, secondTaskID, secondClaim.ExecutionID, "", 50, 0)
 	if err != nil {
 		t.Fatalf("list second execution: %v", err)
 	}

@@ -26,7 +26,6 @@ type Config struct {
 	DatabasePath             string   `json:"database_path"`
 	AllowedRoots             []string `json:"allowed_roots"`
 	LeaseSeconds             int      `json:"lease_seconds"`
-	TaskTimeoutSeconds       int      `json:"task_timeout_seconds"`
 	LogRetentionDays         int      `json:"log_retention_days"`
 	CancelGraceSeconds       int      `json:"cancel_grace_seconds"`
 	HeartbeatIntervalSeconds int      `json:"heartbeat_interval_seconds"`
@@ -44,7 +43,6 @@ func Default() Config {
 		DatabasePath:             "./data/hub.db",
 		AllowedRoots:             nil,
 		LeaseSeconds:             300,
-		TaskTimeoutSeconds:       1800,
 		LogRetentionDays:         30,
 		CancelGraceSeconds:       60,
 		HeartbeatIntervalSeconds: 10,
@@ -126,9 +124,6 @@ func (cfg *Config) validate() error {
 	if cfg.LeaseSeconds < 60 || cfg.LeaseSeconds > 1800 {
 		return fmt.Errorf("lease_seconds must be between 60 and 1800, got %d", cfg.LeaseSeconds)
 	}
-	if cfg.TaskTimeoutSeconds < 60 || cfg.TaskTimeoutSeconds > 7200 {
-		return fmt.Errorf("task_timeout_seconds must be between 60 and 7200, got %d", cfg.TaskTimeoutSeconds)
-	}
 	if cfg.CancelGraceSeconds < 10 || cfg.CancelGraceSeconds > 600 {
 		return fmt.Errorf("cancel_grace_seconds must be between 10 and 600, got %d", cfg.CancelGraceSeconds)
 	}
@@ -138,6 +133,7 @@ func (cfg *Config) validate() error {
 	if cfg.LeaseSweepIntervalSecs < 5 || cfg.LeaseSweepIntervalSecs > 300 {
 		return fmt.Errorf("lease_sweep_interval_seconds must be between 5 and 300, got %d", cfg.LeaseSweepIntervalSecs)
 	}
+	// U3: task_timeout_seconds 已删除承诺（任务总时长只受租约与审批过期约束），不再有任务级超时管控。
 	// 回收周期必须短于租约，否则租约过期后无人回收，超时语义不成立。
 	if cfg.LeaseSweepIntervalSecs >= cfg.LeaseSeconds {
 		return fmt.Errorf(

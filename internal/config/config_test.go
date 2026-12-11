@@ -93,7 +93,6 @@ func TestRejectsOutOfRangeSettings(t *testing.T) {
 	cases := map[string]string{
 		"lease too small":     `{"lease_seconds": 10}`,
 		"lease too large":     `{"lease_seconds": 99999}`,
-		"timeout too small":   `{"task_timeout_seconds": 5}`,
 		"cancel grace wrong":  `{"cancel_grace_seconds": 1}`,
 		"heartbeat too small": `{"heartbeat_interval_seconds": 1}`,
 	}

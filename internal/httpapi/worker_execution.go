@@ -377,6 +377,30 @@ func (server *Server) writeWorkerExecutionError(
 	case errors.Is(err, domain.ErrInvalidTransition):
 		writeError(responseWriter, http.StatusConflict, codeInvalidTransition,
 			"task state transition is not allowed", nil)
+	case errors.Is(err, execution.ErrApprovalNotFound):
+		writeError(responseWriter, http.StatusNotFound, codeApprovalNotFound,
+			"approval not found", nil)
+	case errors.Is(err, execution.ErrApprovalAlreadyDecided):
+		writeError(responseWriter, http.StatusConflict, codeApprovalAlreadyDecided,
+			"approval has already been decided", nil)
+	case errors.Is(err, execution.ErrApprovalExpired):
+		writeError(responseWriter, http.StatusConflict, codeApprovalExpired,
+			"approval has expired", nil)
+	case errors.Is(err, execution.ErrApprovalConflict):
+		writeError(responseWriter, http.StatusConflict, codeApprovalConflict,
+			"approval conflicts with an existing approval", nil)
+	case errors.Is(err, execution.ErrApprovalExecutionInactive):
+		writeError(responseWriter, http.StatusConflict, codeApprovalExecutionEnded,
+			"execution is no longer active", nil)
+	case errors.Is(err, execution.ErrApprovalReplyInconsistent):
+		writeError(responseWriter, http.StatusConflict, codeInvalidTransition,
+			"reply status is inconsistent with approval status", nil)
+	case errors.Is(err, execution.ErrInvalidApprovalInput):
+		writeError(responseWriter, http.StatusBadRequest, codeInvalidRequest,
+			err.Error(), nil)
+	case errors.Is(err, execution.ErrProjectNotActive):
+		writeError(responseWriter, http.StatusConflict, codeProjectStatusConflict,
+			"project is not active", nil)
 	case errors.Is(err, execution.ErrInvalidReport):
 		writeError(responseWriter, http.StatusBadRequest, codeInvalidRequest,
 			"worker report is invalid", nil)

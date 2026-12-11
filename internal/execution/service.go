@@ -636,6 +636,41 @@ func (service *Service) endExecutionWithVerifier(
 		return fmt.Errorf("cancel pending approvals: %w", err)
 	}
 
+	// 5b) 已决策未确认标 unknown；U2 fail-closed：approved 未确认（无回复证据）时，
+	//     Worker 自报 complete/release/fail 都不能证明外部操作已确认，必须覆盖原去向
+	//     （review/pending/failed）落 failed(approval_delivery_unknown)。
+	//     取消优先：decide 已因 cancel_requested 给出 cancelled 时不覆盖——明确的用户取消是
+	//     更高优先级的终止意图，仍保留 approved + unknown 证据并清指针（见 ForceCancel 同规则）。
+	//     探测不带 reply_status=''，unknown 后重扫仍命中，避免二次结束时漏检；
+	//     reply_status='once' 只是送达自报、不解除本分支；只有将来 Hub 落列可信工具结果证据后才能收窄探测。
+	if err := markExecutionApprovalsUnknown(ctx, tx, executionID, now); err != nil {
+		return fmt.Errorf("mark unconfirmed approvals on execution end: %w", err)
+	}
+	hasUnconfirmedApproved, err := hasUnconfirmedApprovedApproval(ctx, tx, executionID)
+	if err != nil {
+		return fmt.Errorf("probe unconfirmed approved approvals on execution end: %w", err)
+	}
+	if hasUnconfirmedApproved && outcome.TaskStatus != task.StatusCancelled {
+		if err := task.ValidateTransition(current, task.StatusFailed); err != nil {
+			return err
+		}
+		outcome.TaskStatus = task.StatusFailed
+		outcome.ExecutionOutcome = OutcomeFailed
+		outcome.ErrorCode = "approval_delivery_unknown"
+		outcome.ErrorMessage = "approved approval was not confirmed before execution ended"
+		outcome.FinalizeTask = true
+		outcome.Reason = "approval_delivery_unknown"
+		resultSummary = ""
+		// Execution already ended above in this tx; rewrite outcome/reason in place (no second End).
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_executions
+			   SET outcome = ?, end_reason = ?, updated_at = ?
+			 WHERE id = ?`,
+			string(outcome.ExecutionOutcome), outcome.Reason, domain.FormatTime(now), executionID); err != nil {
+			return fmt.Errorf("rewrite execution outcome on approval fail-closed: %w", err)
+		}
+	}
+
 	// 6) 更新任务
 	if err := updateTaskAfterEnd(ctx, tx, taskID, outcome, resultSummary, now); err != nil {
 		return err
@@ -662,7 +697,8 @@ func updateTaskAfterEnd(
 	taskID string, outcome endExecutionOutcome, resultSummary string, now time.Time,
 ) error {
 	// 回 pending 时保留 agent 归属历史，但清空当前指针
-	clearAgentPointer := outcome.TaskStatus == task.StatusPending
+	// 回 pending 或落终态失败时都清当前指针：终态任务不得继续占用 Agent/execution 指针。
+	clearAgentPointer := outcome.TaskStatus == task.StatusPending || outcome.FinalizeTask
 
 	var finishedAt any
 	if outcome.FinalizeTask {

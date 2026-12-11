@@ -12,6 +12,7 @@ import (
 	"github.com/acmpjob/ai-agent-platform/internal/database"
 	"github.com/acmpjob/ai-agent-platform/internal/domain"
 	"github.com/acmpjob/ai-agent-platform/internal/security"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
 )
 
 // 审批领域错误。HTTP 层按这些值映射 400/404/409。
@@ -38,8 +39,9 @@ const (
 	DefaultApprovalWaitSeconds = 25
 	MaxApprovalWaitSeconds     = 60
 
-	defaultApprovalTimeoutSeconds = 600
-	maxApprovalTimeoutSeconds     = 3600
+	// U1: timeout <= lease. Default 300, max 1800; worker path converges to min(300, lease).
+	defaultApprovalTimeoutSeconds = 300
+	maxApprovalTimeoutSeconds     = 1800
 
 	maxApprovalActionLength      = 500
 	maxApprovalDescriptionLength = 4000
@@ -219,6 +221,25 @@ func (store *approvalStore) FindByExternalRequest(
 	return &record, nil
 }
 
+// FindByID 按主键读取审批；不存在返回 (nil, nil)。
+func (store *approvalStore) FindByID(
+	ctx context.Context, approvalID string,
+) (*ApprovalRecord, error) {
+	row := store.executor.QueryRowContext(ctx, `
+		SELECT `+approvalColumns+`
+		  FROM task_approvals
+		 WHERE id = ?`, approvalID)
+
+	record, err := scanApprovalRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find approval %s: %w", approvalID, err)
+	}
+	return &record, nil
+}
+
 // ExecutionState 返回审批归属校验所需的项目与执行轮次状态。
 func (store *approvalStore) ExecutionState(
 	ctx context.Context, executionID string,
@@ -282,6 +303,9 @@ func (store *approvalStore) Decide(
 		          AND task_executions.task_id = ?
 		          AND tasks.project_id = ?
 		          AND task_executions.status = 'active'
+		          AND tasks.cancel_requested = 0
+		          AND projects.status = 'active'
+		          AND (tasks.status = 'waiting_approval' OR task_approvals.source <> 'opencode_permission')
 		   )`,
 		decision, decidedBy, domain.FormatTime(now), note, domain.FormatTime(now),
 		approvalID, executionID, taskID, projectID)
@@ -377,6 +401,25 @@ func (store *approvalStore) CountByExecution(
 		return 0, fmt.Errorf("count approvals for execution %s: %w", executionID, err)
 	}
 	return total, nil
+}
+
+// revertTaskFromWaitingTx 在审批过期且无残余 pending 时把任务从 waiting_approval 回到 running（同一事务）。
+// 只对真正处于 waiting_approval 的任务生效；不强行改动其他状态。
+func revertTaskFromWaitingTx(
+	ctx context.Context, tx *sql.Tx, taskID, executionID string, now time.Time,
+) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = 'running', updated_at = ?
+		 WHERE id = ? AND status = 'waiting_approval'
+		   AND NOT EXISTS (
+		       SELECT 1 FROM task_approvals
+		        WHERE execution_id = ? AND status = 'pending'
+		   )`,
+		domain.FormatTime(now), taskID, executionID); err != nil {
+		return fmt.Errorf("revert task %s from waiting approval: %w", taskID, err)
+	}
+	return nil
 }
 
 // cancelPendingApprovalsTx 在一个写事务内取消该轮次的 pending 审批，并写审计。
@@ -484,14 +527,23 @@ func (service *Service) notifyApprovalChanged(approvalID string) {
 	}
 }
 
-// CreateApproval 在执行轮次下创建审批请求。
+// CreateApproval 在执行轮次下创建审批请求（控制台路径，不查租约到期；执行轮次 active 由内部校验）。
+func (service *Service) CreateApproval(
+	ctx context.Context, projectID, taskID, executionID string,
+	input CreateApprovalInput,
+) (*ApprovalRecord, bool, error) {
+	return service.createApprovalInternal(ctx, projectID, taskID, executionID, input, false)
+}
+
+// createApprovalInternal 是创建唯一实现。requireLease 时在同一 WriteTx 内追加 lease_expires_at > now 谓词，
+// 使 Worker 写权校验（A1）与插入同事务，不存在校验后租约过期的 TOCTOU 窗口。
 //
 // 事务内顺序：Scope 校验 → 项目/执行状态检查 → 幂等插入 → 审计。
 // external_request_id 非空时，同一 execution 内的重复请求返回原记录；
 // 内容不一致返回 ErrApprovalConflict。
-func (service *Service) CreateApproval(
+func (service *Service) createApprovalInternal(
 	ctx context.Context, projectID, taskID, executionID string,
-	input CreateApprovalInput,
+	input CreateApprovalInput, requireLease bool,
 ) (*ApprovalRecord, bool, error) {
 	action := strings.TrimSpace(input.Action)
 	if action == "" {
@@ -584,6 +636,74 @@ func (service *Service) CreateApproval(
 	if executionStatus != string(StatusActive) {
 		return nil, false, fmt.Errorf("%w: execution %s is %s",
 			ErrApprovalExecutionInactive, executionID, executionStatus)
+	}
+
+	if requireLease {
+		var leaseExpiresAt string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT lease_expires_at FROM task_executions WHERE id = ?`, executionID).Scan(&leaseExpiresAt); err != nil {
+			return nil, false, fmt.Errorf("load execution lease %s: %w", executionID, err)
+		}
+		leaseExpiry, err := domain.ParseTime(leaseExpiresAt)
+		if err != nil {
+			return nil, false, fmt.Errorf("parse execution lease %s: %w", executionID, err)
+		}
+		if !leaseExpiry.After(now) {
+			return nil, false, fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
+		}
+		// U1 以剩余租约为准（不是配置总时长）：expires_at = now + effective 必须 <= lease_expires_at。
+		// now 在本事务开头取一次，leaseExpiry 与 ExpiresAt 用同一时间基准；
+		// 本检查在 WriteTx 内、Insert 前，续租/过期并发写被写事务串行化，不存在检查后窗口。
+		remainingSeconds := int64(leaseExpiry.Sub(now) / time.Second)
+		effectiveTimeoutSeconds := int64(timeoutSeconds)
+		if input.TimeoutSeconds == 0 {
+			effectiveTimeoutSeconds = int64(defaultApprovalTimeoutSeconds)
+			if remainingSeconds < effectiveTimeoutSeconds {
+				effectiveTimeoutSeconds = remainingSeconds
+			}
+		} else if int64(input.TimeoutSeconds) > remainingSeconds {
+			return nil, false, fmt.Errorf("%w: timeout_seconds %d exceeds remaining lease %ds",
+				ErrInvalidApprovalInput, input.TimeoutSeconds, remainingSeconds)
+		}
+		if effectiveTimeoutSeconds < 1 {
+			return nil, false, fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
+		}
+		record.ExpiresAt = now.Add(time.Duration(effectiveTimeoutSeconds) * time.Second)
+	}
+
+	// Single-pending guard for opencode_permission: a second pending in same execution is 409.
+	// Recovery from race: fall through to INSERT to surface unique-violation idempotency/conflict semantics.
+	if source == "opencode_permission" {
+		var pendingCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_approvals WHERE execution_id = ? AND status = 'pending'`,
+			executionID).Scan(&pendingCount); err != nil {
+			return nil, false, fmt.Errorf("count pending approvals: %w", err)
+		}
+		if pendingCount > 0 {
+			// Same external_request_id + same content is idempotent replay, not a conflict.
+			if externalRequestID != "" {
+				existing, findErr := approvals.FindByExternalRequest(ctx, executionID, externalRequestID)
+				if findErr != nil {
+					return nil, false, findErr
+				}
+				if existing != nil && sameApprovalContent(*existing, action, description, riskLevel, source) {
+					redactApprovalRecord(existing)
+					return existing, false, nil
+				}
+			}
+			return nil, false, fmt.Errorf("%w: execution %s already has a pending approval",
+				ErrApprovalConflict, executionID)
+		}
+	}
+	if source == "opencode_permission" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET status = 'waiting_approval', updated_at = ?
+			 WHERE id = ? AND status = 'running'`,
+			domain.FormatTime(now), taskID); err != nil {
+			return nil, false, fmt.Errorf("move task to waiting approval: %w", err)
+		}
 	}
 
 	record.taskIDForInsert = taskID
@@ -755,6 +875,9 @@ func (service *Service) DecideApproval(
 		}, now); err != nil {
 			return nil, err
 		}
+		if err := revertTaskFromWaitingTx(ctx, tx, scope.TaskID, scope.ExecutionID, now); err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, fmt.Errorf("commit approval expiry: %w", err)
 		}
@@ -769,12 +892,78 @@ func (service *Service) DecideApproval(
 		return nil, err
 	}
 	if affected == 0 {
-		_, executionStatus, stateErr := approvals.ExecutionState(ctx, scope.ExecutionID)
-		if stateErr == nil && executionStatus != string(StatusActive) {
-			return nil, fmt.Errorf("%w: execution %s is %s",
-				ErrApprovalExecutionInactive, executionID, executionStatus)
+		currentRecord, findErr := approvals.FindInExecution(ctx, scope.ExecutionID, approvalID)
+		if findErr == nil && currentRecord.Status != "pending" {
+			return nil, fmt.Errorf("%w: approval status is %s", ErrApprovalAlreadyDecided, currentRecord.Status)
+		}
+		projectStatus, executionStatus, stateErr := approvals.ExecutionState(ctx, scope.ExecutionID)
+		if stateErr == nil {
+			if executionStatus != string(StatusActive) {
+				return nil, fmt.Errorf("%w: execution %s is %s",
+					ErrApprovalExecutionInactive, executionID, executionStatus)
+			}
+			if projectStatus != "active" {
+				return nil, fmt.Errorf("%w: project %s is %s",
+					ErrProjectNotActive, projectID, projectStatus)
+			}
+		}
+		var cancelRequested int
+		if loadErr := tx.QueryRowContext(ctx,
+			`SELECT cancel_requested FROM tasks WHERE id = ?`, scope.TaskID).Scan(&cancelRequested); loadErr == nil && cancelRequested == 1 {
+			return nil, fmt.Errorf("%w: task %s", domain.ErrCancelRequested, scope.TaskID)
 		}
 		return nil, fmt.Errorf("%w: approval changed concurrently", ErrApprovalAlreadyDecided)
+	}
+
+	// State-machine wiring in same tx: approved returns waiting task to running (when no pending left);
+	// rejected ends execution and fails task from waiting_approval, never back to pending.
+	var taskStatus string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT status FROM tasks WHERE id = ?`, scope.TaskID).Scan(&taskStatus); err != nil {
+		return nil, fmt.Errorf("load task status for approval decision: %w", err)
+	}
+	if decision == "rejected" && taskStatus == string(task.StatusWaitingApproval) {
+		if err := service.store.End(ctx, tx, scope.ExecutionID, OutcomeFailed, "approval_rejected", now); err != nil {
+			return nil, err
+		}
+		if err := cancelPendingApprovalsTx(ctx, tx, scope.ExecutionID, "approval rejected", now); err != nil {
+			return nil, fmt.Errorf("cancel pending approvals on approval rejection: %w", err)
+		}
+		if err := markExecutionApprovalsUnknown(ctx, tx, scope.ExecutionID, now); err != nil {
+			return nil, fmt.Errorf("mark unconfirmed approvals on approval rejection: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET status = 'failed',
+			       error_code = 'approval_rejected',
+			       error_message = 'approval was rejected',
+			       finished_at = ?,
+			       agent_id = NULL,
+			       current_execution_id = NULL,
+			       updated_at = ?
+			 WHERE id = ?`,
+			domain.FormatTime(now), domain.FormatTime(now), scope.TaskID); err != nil {
+			return nil, fmt.Errorf("fail task on approval rejection: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agents
+			   SET status = 'online', current_task_id = NULL, current_execution_id = NULL, updated_at = ?
+			 WHERE current_task_id = ?`, domain.FormatTime(now), scope.TaskID); err != nil {
+			return nil, fmt.Errorf("reset agent pointer on approval rejection: %w", err)
+		}
+	}
+	if decision == "approved" && taskStatus == string(task.StatusWaitingApproval) {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET status = 'running', updated_at = ?
+			 WHERE id = ? AND status = 'waiting_approval'
+			   AND NOT EXISTS (
+			       SELECT 1 FROM task_approvals
+			        WHERE execution_id = ? AND status = 'pending'
+			   )`,
+			domain.FormatTime(now), scope.TaskID, scope.ExecutionID); err != nil {
+			return nil, fmt.Errorf("return task to running on approval: %w", err)
+		}
 	}
 
 	auditAction := "approval.approved"
@@ -923,6 +1112,11 @@ func (service *Service) expireApprovalIfDue(
 	record, err := approvals.FindInExecution(ctx, scope.ExecutionID, approvalID)
 	if err != nil {
 		return nil, err
+	}
+	if affected > 0 {
+		if err := revertTaskFromWaitingTx(ctx, tx, scope.TaskID, scope.ExecutionID, now); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit approval expiry: %w", err)

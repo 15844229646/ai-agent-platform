@@ -121,6 +121,12 @@ func New(
 				server.handleWorkerReportCommand)
 			router.With(server.workerAuth).Post("/executions/{executionID}/artifacts",
 				server.handleWorkerUploadArtifact)
+			router.With(server.workerAuth).Post("/executions/{executionID}/approvals",
+				server.handleWorkerCreateApproval)
+			router.With(server.workerAuth).Get("/executions/{executionID}/approvals/{approvalID}/wait",
+				server.handleWorkerWaitApproval)
+			router.With(server.workerAuth).Post("/executions/{executionID}/approvals/{approvalID}/reply-confirm",
+				server.handleWorkerReplyConfirm)
 			router.HandleFunc("/*", notImplemented("worker endpoints"))
 		})
 		router.Route("/dashboard", func(router chi.Router) {

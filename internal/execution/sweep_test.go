@@ -138,7 +138,7 @@ func TestSweepP1T03ReclaimWinsRenewRejected(t *testing.T) {
 	}
 }
 
-// P1-T4 决策先于回收：approved 证据被收尾（标 unknown）；任务留原状态位不回 pending（U2/P2 待决）。
+// P1-T4 决策先于回收：approved 证据被收尾（标 unknown）；P2 起任务 fail-closed 落 failed(approval_delivery_unknown)。
 func TestSweepP1T04ApprovedUnconfirmedEvidenceOnly(t *testing.T) {
 	env, ctx := newSweepTestEnv(t)
 	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t04")
@@ -152,8 +152,8 @@ func TestSweepP1T04ApprovedUnconfirmedEvidenceOnly(t *testing.T) {
 	if _, err := env.service.ReclaimExpiredExecution(ctx, executionID); err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
-	// P1 只做证据收尾：reply_status=unknown、status 仍 approved、审计 1 条；
-	// 任务必须留在原状态位 'running'，不得落入 pending/review 可再执行去向（U2/P2 待决）。
+	// P2 U2 fail-closed：reply_status=unknown、status 仍 approved、审计 1 条；
+	// 任务落 failed(approval_delivery_unknown) 且清占用指针，不得回 pending。
 	if st := env.approvalReplyStatus(t, "approval-t04"); st != "unknown" {
 		t.Fatalf("reply_status = %q, want unknown", st)
 	}
@@ -163,8 +163,19 @@ func TestSweepP1T04ApprovedUnconfirmedEvidenceOnly(t *testing.T) {
 	if count := env.auditCount(t, "approval.reply_unconfirmed", "approval-t04"); count != 1 {
 		t.Fatalf("reply_unconfirmed audits = %d, want 1", count)
 	}
-	if status := env.taskStatus(t, taskID); status != task.StatusRunning {
-		t.Fatalf("task = %s, want running (left in place, not restored to executable)", status)
+	if status := env.taskStatus(t, taskID); status != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (approval_delivery_unknown, fail-closed)", status)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("task error_code = %q, want approval_delivery_unknown", code)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(
+		`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read current_execution_id: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
 	}
 	if status := env.executionStatus(t, executionID); status != execution.StatusEnded {
 		t.Fatalf("execution = %s, want ended", status)
@@ -434,10 +445,12 @@ func TestSweepP1T14RepeatSweepIdempotentAndConcurrentRenew(t *testing.T) {
 	if env.executionEndedAt(t, executionID) != endedBefore {
 		t.Fatal("execution ended_at changed on re-sweep")
 	}
-	// 任务去向：approved 未确认时 P1 留原状态位（running），不得恢复为 pending 可执行；
-	// 重复扫 0 行，该不变式由 P1-T4 覆盖终态，本处断言稳定不变。
-	if status := env.taskStatus(t, taskID); status != task.StatusRunning {
-		t.Fatalf("task = %s, want running (stable, not restored)", status)
+	// 任务去向：approved 未确认时 P2 fail-closed 落 failed；重复扫 0 行，终态稳定不变。
+	if status := env.taskStatus(t, taskID); status != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (stable fail-closed)", status)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("task error_code = %q, want approval_delivery_unknown", code)
 	}
 }
 

@@ -116,7 +116,9 @@ func (service *Service) ReclaimExpiredExecution(
 	if err != nil {
 		return nil, fmt.Errorf("probe unconfirmed approved approvals on reclaim: %w", err)
 	}
-	if hasUnconfirmedApproved {
+	// 取消优先规则（与 endExecutionWithVerifier / ForceCancel 一致）：cancel_requested=1 时
+	// 不走 fail-closed 落 failed，改走步骤 5 的 cancelled 分支；approved + unknown 证据已在 4b 保留。
+	if hasUnconfirmedApproved && cancelRequested == 0 {
 		blockedResult, blockedErr := service.finishUnconfirmedReclaim(ctx, tx, executionID, taskID, currentStatus, now)
 		if blockedErr != nil {
 			return nil, blockedErr
@@ -168,6 +170,8 @@ func (service *Service) ReclaimExpiredExecution(
 
 	// 8) 更新任务
 	backToPending := nextStatus == task.StatusPending
+	// 回 pending 或取消落终态时清任务占用指针；Agent 指针在步骤 9 同步重置。
+	clearPointers := backToPending || nextStatus == task.StatusCancelled
 	var finishedAt any
 	if !backToPending {
 		finishedAt = domain.FormatTime(now)
@@ -185,13 +189,13 @@ func (service *Service) ReclaimExpiredExecution(
 		string(nextStatus), errorCode,
 		errorMessage, errorMessage,
 		finishedAt,
-		boolToInt(backToPending), boolToInt(backToPending),
+		boolToInt(clearPointers), boolToInt(clearPointers),
 		domain.FormatTime(now), taskID); err != nil {
 		return nil, fmt.Errorf("update task %s after reclaim: %w", taskID, err)
 	}
 
-	// 9) 重置 Agent 指针（仅在回 pending 时）
-	if backToPending {
+	// 9) 重置 Agent 指针（回 pending 或取消终态时）
+	if clearPointers {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agents
 			   SET status = 'online', current_task_id = NULL, current_execution_id = NULL, updated_at = ?
@@ -398,6 +402,23 @@ func (service *Service) ForceCancelExpired(
 		}
 	}
 
+	// U2 fail-closed: approved unconfirmed keeps approval 'approved' + reply unknown, never masquerades.
+	if executionID.Valid && executionID.String != "" {
+		hasUnconfirmedApproved, err := hasUnconfirmedApprovedApproval(ctx, tx, executionID.String)
+		if err != nil {
+			return false, fmt.Errorf("probe unconfirmed approved approvals on force cancel: %w", err)
+		}
+		if hasUnconfirmedApproved {
+			if err := insertAuditEvent(ctx, tx, auditEventInput{
+				Action: "approval.delivery_unknown", Actor: "system", TargetType: "task",
+				TargetID: taskID, TaskID: taskID, ExecutionID: executionID.String,
+				Details: map[string]any{"reason": "approval_delivery_unknown", "cancel_not_acknowledged": true},
+			}, now); err != nil {
+				return false, err
+			}
+		}
+	}
+
 	// 任务强制置 cancelled，并记录「未确认终止」
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
@@ -464,23 +485,46 @@ func (service *Service) finishBlockedReclaim(
 	}, nil
 }
 
-// finishUnconfirmedReclaim 处理「approved 未确认」的安全留位：
-// 在调用方事务内给 execution 补 outcome/end_reason 并写 unknown 证据审计之外的留位审计，
-// 任务保持原状态位不动（不回 pending），最终去向由 P2 在 U2 确认后统一决定。
-// 与非法流转坏行分开用 end_reason，避免把安全留位误读成脏数据。
+// finishUnconfirmedReclaim 是 U2 Fail-Closed 终点：
+// approved 未确认时任务落 failed(approval_delivery_unknown)，清任务与 Agent 占用指针，
+// execution 以 failed 结束；审批保留 approved + reply_status=unknown（上方 markExecutionApprovalsUnknown 已写证据）。
+// 不回 pending：人工重试必须新建 execution，旧轮次迟到消息不得覆盖新轮次。
 func (service *Service) finishUnconfirmedReclaim(
 	ctx context.Context, tx *sql.Tx, executionID, taskID, currentStatus string, now time.Time,
 ) (*ReclaimResult, error) {
+	if err := task.ValidateTransition(task.Status(currentStatus), task.StatusFailed); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_executions SET outcome = 'failed', end_reason = 'reclaim_approved_unconfirmed', updated_at = ? WHERE id = ?`,
 		domain.FormatTime(now), executionID); err != nil {
 		return nil, fmt.Errorf("finish unconfirmed reclaim execution %s: %w", executionID, err)
 	}
 
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = 'failed',
+		       error_code = 'approval_delivery_unknown',
+		       error_message = 'approved approval was not confirmed before execution ended',
+		       finished_at = ?,
+		       agent_id = NULL,
+		       current_execution_id = NULL,
+		       updated_at = ?
+		 WHERE id = ?`,
+		domain.FormatTime(now), domain.FormatTime(now), taskID); err != nil {
+		return nil, fmt.Errorf("fail task on unconfirmed approved reclaim: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agents
+		   SET status = 'online', current_task_id = NULL, current_execution_id = NULL, updated_at = ?
+		 WHERE current_task_id = ?`, domain.FormatTime(now), taskID); err != nil {
+		return nil, fmt.Errorf("reset agent pointer on unconfirmed approved reclaim: %w", err)
+	}
+
 	if err := insertAuditEvent(ctx, tx, auditEventInput{
 		Action: "reclaim.approved_unconfirmed", Actor: "system", TargetType: "execution",
 		TargetID: executionID, TaskID: taskID, ExecutionID: executionID,
-		Details: map[string]any{"current_status": currentStatus, "reason": "approved_unconfirmed_left_in_place"},
+		Details: map[string]any{"current_status": currentStatus, "reason": "approval_delivery_unknown"},
 	}, now); err != nil {
 		return nil, err
 	}
@@ -489,13 +533,16 @@ func (service *Service) finishUnconfirmedReclaim(
 		return nil, fmt.Errorf("commit unconfirmed reclaim: %w", err)
 	}
 
-	slog.Warn("reclaim left task in place due to unconfirmed approved approval; execution ended",
+	slog.Warn("reclaim failed task due to unconfirmed approved approval; execution ended",
 		"task_id", taskID, "execution_id", executionID, "current_status", currentStatus)
 	service.publisher.Publish("task.execution.ended", map[string]any{
 		"task_id": taskID, "execution_id": executionID, "outcome": string(OutcomeFailed),
 	})
+	service.publisher.Publish("task.updated", map[string]any{
+		"task_id": taskID, "status": string(task.StatusFailed), "error_code": "approval_delivery_unknown",
+	})
 	return &ReclaimResult{
-		Reclaimed: false, TaskID: taskID, ExecutionID: executionID,
-		TaskStatus: task.Status(currentStatus), ExecutionOutcome: OutcomeFailed,
+		Reclaimed: true, TaskID: taskID, ExecutionID: executionID,
+		TaskStatus: task.StatusFailed, ExecutionOutcome: OutcomeFailed,
 	}, nil
 }
