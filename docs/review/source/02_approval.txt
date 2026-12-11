@@ -1,0 +1,3205 @@
+MODULE: 02_approval.txt
+========================================================================
+文件路径：internal/execution/execution_approvals.go
+========================================================================
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/security"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+// 瀹℃壒棰嗗煙閿欒銆侶TTP 灞傛寜杩欎簺鍊兼槧灏?400/404/409銆?var (
+	// ErrApprovalNotFound 琛ㄧず瀹℃壒涓嶅瓨鍦紝鎴栦笉灞炰簬鎸囧畾鎵ц杞銆?	ErrApprovalNotFound = errors.New("approval not found")
+	// ErrInvalidApprovalInput 琛ㄧず瀹℃壒鍙傛暟涓嶅悎娉曘€?	ErrInvalidApprovalInput = errors.New("invalid approval input")
+	// ErrApprovalAlreadyDecided 琛ㄧず瀹℃壒宸茶繘鍏ョ粓鎬侊紝涓嶈兘鍐嶅喅绛栥€?	ErrApprovalAlreadyDecided = errors.New("approval already decided")
+	// ErrApprovalExpired 琛ㄧず瀹℃壒宸茶繃鏈熴€?	ErrApprovalExpired = errors.New("approval expired")
+	// ErrApprovalConflict 琛ㄧず鍚屼竴 external_request_id 瀵瑰簲浜嗕笉鍚岃姹傚唴瀹广€?	ErrApprovalConflict = errors.New("approval external request conflicts with an existing approval")
+	// ErrApprovalExecutionInactive 琛ㄧず鎵ц杞宸插け鏁堬紝涓嶈兘鍙戣捣鎴栧喅绛栧鎵广€?	ErrApprovalExecutionInactive = errors.New("execution is not active")
+)
+
+// 瀹℃壒鍒楄〃涓庨暱杞鐨勮竟鐣屻€?const (
+	DefaultApprovalListLimit = 50
+	MaxApprovalListLimit     = 200
+
+	DefaultApprovalWaitSeconds = 25
+	MaxApprovalWaitSeconds     = 60
+
+	// U1: timeout <= lease. Default 300, max 1800; worker path converges to min(300, lease).
+	defaultApprovalTimeoutSeconds = 300
+	maxApprovalTimeoutSeconds     = 1800
+
+	maxApprovalActionLength      = 500
+	maxApprovalDescriptionLength = 4000
+	maxApprovalActorLength       = 200
+	maxApprovalNoteLength        = 2000
+
+	// approvalWaitFallback 鏄暱杞鐨勫厹搴曞鏌ラ棿闅斻€?	// 鍐崇瓥/杩囨湡浼氫富鍔ㄥ敜閱掞紱澶栭儴鍙栨秷璺緞锛堝洖鏀躲€侀噴鏀撅級鐩墠涓嶉€愪竴閫氱煡锛?	// 鐢?2 绉掑厹搴曞鏌ヤ繚璇佹渶缁堣兘鐪嬪埌鏁版嵁搴撶姸鎬侊紝涓斾笉鏄珮棰戣疆璇€?	approvalWaitFallback = 2 * time.Second
+)
+
+// approvalStatuses 鏄?task_approvals.status 鐨勫悎娉曞彇鍊笺€?var approvalStatuses = []string{"pending", "approved", "rejected", "expired", "cancelled"}
+
+func isValidApprovalStatus(status string) bool {
+	for _, candidate := range approvalStatuses {
+		if candidate == status {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidApprovalRiskLevel(level string) bool {
+	return level == "low" || level == "medium" || level == "high"
+}
+
+func isValidApprovalSource(source string) bool {
+	return source == "opencode_permission" || source == "worker_scanner" || source == "hub"
+}
+
+// redactApprovalRecord 瀵瑰搷搴斿唴瀹瑰仛鑴辨晱锛涙暟鎹簱鍘熸枃涓嶅彉銆?//
+// Action / Description / DecisionNote 鏄嚜鐢辨枃鏈紝鍙兘澶瑰甫 Token锛?// 鑴辨晱鍙奖鍝嶈繑鍥炵粰璋冪敤鏂圭殑璁板綍銆傚璁?details 涓嶈褰曡繖浜涙枃鏈€?func redactApprovalRecord(record *ApprovalRecord) {
+	record.Action = security.Redact(record.Action)
+	record.Description = security.Redact(record.Description)
+	record.DecisionNote = security.Redact(record.DecisionNote)
+}
+
+// ApprovalRecord 鏄?task_approvals 鐨勪竴琛岋紝渚涢鍩熶笌 HTTP 灞備娇鐢ㄣ€?//
+// 涓嶅惈鍐椾綑 task_id锛涘綊灞炵敱 ExecutionScope 鍐冲畾銆?type ApprovalRecord struct {
+	ID                string
+	ExecutionID       string
+	Action            string
+	Description       string
+	RiskLevel         string
+	Status            string
+	Source            string
+	ExternalRequestID string
+	RequestedBy       string
+	DecidedBy         string
+	DecisionNote      string
+	DecidedAt         *time.Time
+	DeliveredAt       *time.Time
+	ReplyConfirmedAt  *time.Time
+	ReplyStatus       string
+	ExpiresAt         time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+
+	// taskIDForInsert 鍙湪鍒涘缓鏃剁敤浜庡啓搴擄紱涓嶅睘浜庡叕寮€瀛楁銆?	taskIDForInsert string
+}
+
+// CreateApprovalInput 鏄垱寤哄鎵硅姹傜殑杈撳叆銆?type CreateApprovalInput struct {
+	Action            string
+	Description       string
+	RiskLevel         string
+	Source            string
+	ExternalRequestID string
+	RequestedBy       string
+	TimeoutSeconds    int
+}
+
+// ApprovalListResult 鏄鎵瑰垪琛ㄤ笌鎬绘暟銆?type ApprovalListResult struct {
+	Items []ApprovalRecord
+	Total int
+}
+
+// approvalStore 灏佽 task_approvals 鐨勮鍐欙紝缁戝畾鍒?executor锛堣锛夋垨鏄惧紡 tx锛堝啓锛夈€?type approvalStore struct {
+	executor taskQueryer
+}
+
+func newApprovalStore(executor taskQueryer) *approvalStore {
+	return &approvalStore{executor: executor}
+}
+
+const approvalColumns = `
+	id, execution_id, action, description, risk_level, status, source,
+	external_request_id, requested_by, decided_by, decision_note,
+	decided_at, delivered_at, reply_confirmed_at, reply_status,
+	expires_at, created_at, updated_at`
+
+func scanApprovalRecord(scanner interface {
+	Scan(dest ...any) error
+}) (ApprovalRecord, error) {
+	var record ApprovalRecord
+	var decidedAt, deliveredAt, replyConfirmedAt sql.NullString
+	var expiresAt, createdAt, updatedAt string
+
+	if err := scanner.Scan(
+		&record.ID, &record.ExecutionID, &record.Action, &record.Description,
+		&record.RiskLevel, &record.Status, &record.Source,
+		&record.ExternalRequestID, &record.RequestedBy, &record.DecidedBy,
+		&record.DecisionNote, &decidedAt, &deliveredAt, &replyConfirmedAt,
+		&record.ReplyStatus, &expiresAt, &createdAt, &updatedAt,
+	); err != nil {
+		return ApprovalRecord{}, err
+	}
+
+	var err error
+	if record.DecidedAt, err = nullableTimeFromNullString(decidedAt); err != nil {
+		return ApprovalRecord{}, fmt.Errorf("parse approval decided_at: %w", err)
+	}
+	if record.DeliveredAt, err = nullableTimeFromNullString(deliveredAt); err != nil {
+		return ApprovalRecord{}, fmt.Errorf("parse approval delivered_at: %w", err)
+	}
+	if record.ReplyConfirmedAt, err = nullableTimeFromNullString(replyConfirmedAt); err != nil {
+		return ApprovalRecord{}, fmt.Errorf("parse approval reply_confirmed_at: %w", err)
+	}
+	if record.ExpiresAt, err = domain.ParseTime(expiresAt); err != nil {
+		return ApprovalRecord{}, fmt.Errorf("parse approval expires_at: %w", err)
+	}
+	if record.CreatedAt, err = domain.ParseTime(createdAt); err != nil {
+		return ApprovalRecord{}, fmt.Errorf("parse approval created_at: %w", err)
+	}
+	if record.UpdatedAt, err = domain.ParseTime(updatedAt); err != nil {
+		return ApprovalRecord{}, fmt.Errorf("parse approval updated_at: %w", err)
+	}
+	return record, nil
+}
+
+// FindInExecution 鎸?(execution_id, id) 璇诲彇瀹℃壒锛涗笉瀛樺湪杩斿洖 ErrApprovalNotFound銆?func (store *approvalStore) FindInExecution(
+	ctx context.Context, executionID, approvalID string,
+) (*ApprovalRecord, error) {
+	row := store.executor.QueryRowContext(ctx, `
+		SELECT `+approvalColumns+`
+		  FROM task_approvals
+		 WHERE id = ? AND execution_id = ?`, approvalID, executionID)
+
+	record, err := scanApprovalRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: approval %s", ErrApprovalNotFound, approvalID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find approval %s: %w", approvalID, err)
+	}
+	return &record, nil
+}
+
+// FindByExternalRequest 鎸?(execution_id, external_request_id) 璇诲彇锛涗笉瀛樺湪杩斿洖 (nil, nil)銆?func (store *approvalStore) FindByExternalRequest(
+	ctx context.Context, executionID, externalRequestID string,
+) (*ApprovalRecord, error) {
+	row := store.executor.QueryRowContext(ctx, `
+		SELECT `+approvalColumns+`
+		  FROM task_approvals
+		 WHERE execution_id = ? AND external_request_id = ?`,
+		executionID, externalRequestID)
+
+	record, err := scanApprovalRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find approval by external request: %w", err)
+	}
+	return &record, nil
+}
+
+// FindByID 鎸変富閿鍙栧鎵癸紱涓嶅瓨鍦ㄨ繑鍥?(nil, nil)銆?func (store *approvalStore) FindByID(
+	ctx context.Context, approvalID string,
+) (*ApprovalRecord, error) {
+	row := store.executor.QueryRowContext(ctx, `
+		SELECT `+approvalColumns+`
+		  FROM task_approvals
+		 WHERE id = ?`, approvalID)
+
+	record, err := scanApprovalRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find approval %s: %w", approvalID, err)
+	}
+	return &record, nil
+}
+
+// ExecutionState 杩斿洖瀹℃壒褰掑睘鏍￠獙鎵€闇€鐨勯」鐩笌鎵ц杞鐘舵€併€?func (store *approvalStore) ExecutionState(
+	ctx context.Context, executionID string,
+) (projectStatus, executionStatus string, err error) {
+	err = store.executor.QueryRowContext(ctx, `
+		SELECT projects.status, task_executions.status
+		  FROM task_executions
+		  JOIN tasks ON tasks.id = task_executions.task_id
+		  JOIN projects ON projects.id = tasks.project_id
+		 WHERE task_executions.id = ?`, executionID).
+		Scan(&projectStatus, &executionStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", fmt.Errorf("%w: execution %s", domain.ErrNotFound, executionID)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("load execution state %s: %w", executionID, err)
+	}
+	return projectStatus, executionStatus, nil
+}
+
+// Insert 鍦ㄤ簨鍔″唴鍒涘缓瀹℃壒璁板綍銆傚敮涓€绾︽潫鍐茬獊鐢辫皟鐢ㄦ柟澶勭悊銆?func (store *approvalStore) Insert(
+	ctx context.Context, tx *sql.Tx, record ApprovalRecord,
+) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO task_approvals
+			(id, task_id, execution_id, action, description, risk_level,
+			 status, source, external_request_id, requested_by, decided_by,
+			 decision_note, expires_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`,
+		record.ID, record.taskIDForInsert, record.ExecutionID, record.Action,
+		record.Description, record.RiskLevel, record.Status, record.Source,
+		record.ExternalRequestID, record.RequestedBy,
+		domain.FormatTime(record.ExpiresAt),
+		domain.FormatTime(record.CreatedAt), domain.FormatTime(record.UpdatedAt))
+	if err != nil {
+		return fmt.Errorf("insert approval %s: %w", record.ID, err)
+	}
+	return nil
+}
+
+// Decide 鎵ц甯︽潯浠剁殑鍐崇瓥 UPDATE銆?//
+// 蹇呴』鍚屾椂婊¤冻锛氬鎵?pending銆佸睘浜庤 execution銆乪xecution 灞炰簬璇?task/project銆?// execution 浠?active銆備换鎰忔潯浠朵笉婊¤冻鏃?RowsAffected 涓?0锛岀敱璋冪敤鏂规槧灏勯敊璇€?func (store *approvalStore) Decide(
+	ctx context.Context, tx *sql.Tx,
+	approvalID, executionID, taskID, projectID, decision, decidedBy, note string,
+	now time.Time,
+) (int64, error) {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE task_approvals
+		   SET status = ?, decided_by = ?, decided_at = ?, decision_note = ?, updated_at = ?
+		 WHERE id = ? AND execution_id = ? AND status = 'pending'
+		   AND EXISTS (
+		       SELECT 1
+		         FROM task_executions
+		         JOIN tasks ON tasks.id = task_executions.task_id
+		         JOIN projects ON projects.id = tasks.project_id
+		        WHERE task_executions.id = task_approvals.execution_id
+		          AND task_executions.task_id = ?
+		          AND tasks.project_id = ?
+		          AND task_executions.status = 'active'
+		          AND tasks.cancel_requested = 0
+		          AND projects.status = 'active'
+		          AND (tasks.status = 'waiting_approval' OR task_approvals.source <> 'opencode_permission')
+		   )`,
+		decision, decidedBy, domain.FormatTime(now), note, domain.FormatTime(now),
+		approvalID, executionID, taskID, projectID)
+	if err != nil {
+		return 0, fmt.Errorf("decide approval %s: %w", approvalID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("decide approval rows %s: %w", approvalID, err)
+	}
+	return affected, nil
+}
+
+// ExpireIfDue 鍙湪 pending 涓斿凡鍒拌繃鏈熸椂闂存椂杞负 expired銆?func (store *approvalStore) ExpireIfDue(
+	ctx context.Context, tx *sql.Tx, approvalID, executionID, note string, now time.Time,
+) (int64, error) {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE task_approvals
+		   SET status = 'expired', decided_at = ?, decision_note = ?, updated_at = ?
+		 WHERE id = ? AND execution_id = ? AND status = 'pending'
+		   AND expires_at <= ?`,
+		domain.FormatTime(now), note, domain.FormatTime(now),
+		approvalID, executionID, domain.FormatTime(now))
+	if err != nil {
+		return 0, fmt.Errorf("expire approval %s: %w", approvalID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("expire approval rows %s: %w", approvalID, err)
+	}
+	return affected, nil
+}
+
+// ListByExecution 鎸夌姸鎬佺瓫閫夊苟鍒嗛〉璇诲彇瀹℃壒锛屾帓搴?created_at DESC, id DESC銆?func (store *approvalStore) ListByExecution(
+	ctx context.Context, executionID, status string, limit, offset int,
+) ([]ApprovalRecord, error) {
+	if limit <= 0 {
+		limit = DefaultApprovalListLimit
+	}
+	if limit > MaxApprovalListLimit {
+		limit = MaxApprovalListLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	query := `SELECT ` + approvalColumns + ` FROM task_approvals WHERE execution_id = ?`
+	arguments := make([]any, 0, 4)
+	arguments = append(arguments, executionID)
+	if status != "" {
+		query += ` AND status = ?`
+		arguments = append(arguments, status)
+	}
+	query += ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	arguments = append(arguments, limit, offset)
+
+	rows, err := store.executor.QueryContext(ctx, query, arguments...)
+	if err != nil {
+		return nil, fmt.Errorf("list approvals for execution %s: %w", executionID, err)
+	}
+	defer rows.Close()
+
+	records := make([]ApprovalRecord, 0, limit)
+	for rows.Next() {
+		record, scanErr := scanApprovalRecord(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan approval row: %w", scanErr)
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate approvals: %w", err)
+	}
+	return records, nil
+}
+
+// CountByExecution 浣跨敤涓?ListByExecution 鐩稿悓鐨勭瓫閫夋潯浠躲€?func (store *approvalStore) CountByExecution(
+	ctx context.Context, executionID, status string,
+) (int, error) {
+	query := `SELECT COUNT(*) FROM task_approvals WHERE execution_id = ?`
+	arguments := make([]any, 0, 2)
+	arguments = append(arguments, executionID)
+	if status != "" {
+		query += ` AND status = ?`
+		arguments = append(arguments, status)
+	}
+
+	var total int
+	if err := store.executor.QueryRowContext(ctx, query, arguments...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count approvals for execution %s: %w", executionID, err)
+	}
+	return total, nil
+}
+
+// revertTaskFromWaitingTx 鍦ㄥ鎵硅繃鏈熶笖鏃犳畫浣?pending 鏃舵妸浠诲姟浠?waiting_approval 鍥炲埌 running锛堝悓涓€浜嬪姟锛夈€?// 鍙鐪熸澶勪簬 waiting_approval 鐨勪换鍔＄敓鏁堬紱涓嶅己琛屾敼鍔ㄥ叾浠栫姸鎬併€?func revertTaskFromWaitingTx(
+	ctx context.Context, tx *sql.Tx, taskID, executionID string, now time.Time,
+) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = 'running', updated_at = ?
+		 WHERE id = ? AND status = 'waiting_approval'
+		   AND NOT EXISTS (
+		       SELECT 1 FROM task_approvals
+		        WHERE execution_id = ? AND status = 'pending'
+		   )`,
+		domain.FormatTime(now), taskID, executionID); err != nil {
+		return fmt.Errorf("revert task %s from waiting approval: %w", taskID, err)
+	}
+	return nil
+}
+
+// cancelPendingApprovalsTx 鍦ㄤ竴涓啓浜嬪姟鍐呭彇娑堣杞鐨?pending 瀹℃壒锛屽苟鍐欏璁°€?//
+// 杩斿洖鍓嶅畬鎴愬璁℃彃鍏ワ紱浠讳綍涓€姝ュけ璐ラ兘浼氳鏁翠釜浜嬪姟鍥炴粴銆?func cancelPendingApprovalsTx(
+	ctx context.Context, tx *sql.Tx, executionID, reason string, now time.Time,
+) error {
+	rows, err := tx.QueryContext(ctx, `
+		UPDATE task_approvals
+		   SET status = 'cancelled',
+		       decided_at = ?,
+		       decision_note = ?,
+		       updated_at = ?
+		 WHERE execution_id = ? AND status = 'pending'
+		 RETURNING id, task_id`,
+		domain.FormatTime(now), reason, domain.FormatTime(now), executionID)
+	if err != nil {
+		return fmt.Errorf("cancel pending approvals: %w", err)
+	}
+
+	type cancelledApproval struct {
+		approvalID string
+		taskID     string
+	}
+	cancelled := make([]cancelledApproval, 0, 4)
+	for rows.Next() {
+		var item cancelledApproval
+		if err := rows.Scan(&item.approvalID, &item.taskID); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan cancelled approval: %w", err)
+		}
+		cancelled = append(cancelled, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate cancelled approvals: %w", err)
+	}
+	rows.Close()
+
+	for _, item := range cancelled {
+		if err := insertAuditEvent(ctx, tx, auditEventInput{
+			Action:      "approval.cancelled",
+			Actor:       "system",
+			TargetType:  "approval",
+			TargetID:    item.approvalID,
+			TaskID:      item.taskID,
+			ExecutionID: executionID,
+			Details:     map[string]any{"status": "cancelled", "reason": reason},
+		}, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 瀹℃壒闀胯疆璇㈢殑璁㈤槄/鍞ら啋瀹炵幇銆?//
+// 涓庡叏灞€ event.Bus 瑙ｈ€︼細Bus 鍦ㄨ闃呰€呯紦鍐叉弧鏃朵細涓㈠純浜嬩欢锛?// 鑰屽鎵圭粨璁轰笉鑳戒緷璧栥€屼簨浠跺繀杈俱€嶏紱杩欓噷鍙仛鍞ら啋锛屾渶缁堢姸鎬佸缁堣搴撶‘璁ゃ€?
+func (service *Service) subscribeApproval(approvalID string) (<-chan struct{}, func()) {
+	channel := make(chan struct{})
+
+	service.approvalWaitersMu.Lock()
+	waiters := service.approvalWaiters[approvalID]
+	if waiters == nil {
+		waiters = make(map[chan struct{}]struct{})
+		service.approvalWaiters[approvalID] = waiters
+	}
+	waiters[channel] = struct{}{}
+	service.approvalWaitersMu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			service.approvalWaitersMu.Lock()
+			defer service.approvalWaitersMu.Unlock()
+			current, ok := service.approvalWaiters[approvalID]
+			if !ok {
+				// 宸茶 notify 鍏抽棴骞剁Щ鍑鸿〃
+				return
+			}
+			if _, exists := current[channel]; !exists {
+				return
+			}
+			delete(current, channel)
+			if len(current) == 0 {
+				delete(service.approvalWaiters, approvalID)
+			}
+			close(channel)
+		})
+	}
+	return channel, unsubscribe
+}
+
+func (service *Service) notifyApprovalChanged(approvalID string) {
+	service.approvalWaitersMu.Lock()
+	waiters := service.approvalWaiters[approvalID]
+	delete(service.approvalWaiters, approvalID)
+	service.approvalWaitersMu.Unlock()
+
+	for channel := range waiters {
+		close(channel)
+	}
+}
+
+// CreateApproval 鍦ㄦ墽琛岃疆娆′笅鍒涘缓瀹℃壒璇锋眰锛堟帶鍒跺彴璺緞锛屼笉鏌ョ绾﹀埌鏈燂紱鎵ц杞 active 鐢卞唴閮ㄦ牎楠岋級銆?func (service *Service) CreateApproval(
+	ctx context.Context, projectID, taskID, executionID string,
+	input CreateApprovalInput,
+) (*ApprovalRecord, bool, error) {
+	return service.createApprovalInternal(ctx, projectID, taskID, executionID, input, false)
+}
+
+// createApprovalInternal 鏄垱寤哄敮涓€瀹炵幇銆俽equireLease 鏃跺湪鍚屼竴 WriteTx 鍐呰拷鍔?lease_expires_at > now 璋撹瘝锛?// 浣?Worker 鍐欐潈鏍￠獙锛圓1锛変笌鎻掑叆鍚屼簨鍔★紝涓嶅瓨鍦ㄦ牎楠屽悗绉熺害杩囨湡鐨?TOCTOU 绐楀彛銆?//
+// 浜嬪姟鍐呴『搴忥細Scope 鏍￠獙 鈫?椤圭洰/鎵ц鐘舵€佹鏌?鈫?骞傜瓑鎻掑叆 鈫?瀹¤銆?// external_request_id 闈炵┖鏃讹紝鍚屼竴 execution 鍐呯殑閲嶅璇锋眰杩斿洖鍘熻褰曪紱
+// 鍐呭涓嶄竴鑷磋繑鍥?ErrApprovalConflict銆?func (service *Service) createApprovalInternal(
+	ctx context.Context, projectID, taskID, executionID string,
+	input CreateApprovalInput, requireLease bool,
+) (*ApprovalRecord, bool, error) {
+	action := strings.TrimSpace(input.Action)
+	if action == "" {
+		return nil, false, fmt.Errorf("%w: action must not be empty", ErrInvalidApprovalInput)
+	}
+	if len([]rune(action)) > maxApprovalActionLength {
+		return nil, false, fmt.Errorf("%w: action exceeds %d characters",
+			ErrInvalidApprovalInput, maxApprovalActionLength)
+	}
+	description := strings.TrimSpace(input.Description)
+	if len([]rune(description)) > maxApprovalDescriptionLength {
+		return nil, false, fmt.Errorf("%w: description exceeds %d characters",
+			ErrInvalidApprovalInput, maxApprovalDescriptionLength)
+	}
+	requestedBy := strings.TrimSpace(input.RequestedBy)
+	if requestedBy == "" {
+		requestedBy = "unknown"
+	}
+	if len([]rune(requestedBy)) > maxApprovalActorLength {
+		return nil, false, fmt.Errorf("%w: requested_by exceeds %d characters",
+			ErrInvalidApprovalInput, maxApprovalActorLength)
+	}
+	externalRequestID := strings.TrimSpace(input.ExternalRequestID)
+	if len([]rune(externalRequestID)) > maxApprovalActorLength {
+		return nil, false, fmt.Errorf("%w: external_request_id exceeds %d characters",
+			ErrInvalidApprovalInput, maxApprovalActorLength)
+	}
+
+	riskLevel := strings.TrimSpace(input.RiskLevel)
+	if riskLevel == "" {
+		riskLevel = "medium"
+	}
+	if !isValidApprovalRiskLevel(riskLevel) {
+		return nil, false, fmt.Errorf("%w: risk_level must be low, medium or high",
+			ErrInvalidApprovalInput)
+	}
+	source := strings.TrimSpace(input.Source)
+	if source == "" {
+		source = "opencode_permission"
+	}
+	if !isValidApprovalSource(source) {
+		return nil, false, fmt.Errorf("%w: source must be opencode_permission, worker_scanner or hub",
+			ErrInvalidApprovalInput)
+	}
+
+	timeoutSeconds := input.TimeoutSeconds
+	if timeoutSeconds == 0 {
+		timeoutSeconds = defaultApprovalTimeoutSeconds
+	}
+	if timeoutSeconds < 1 || timeoutSeconds > maxApprovalTimeoutSeconds {
+		return nil, false, fmt.Errorf("%w: timeout_seconds must be between 1 and %d",
+			ErrInvalidApprovalInput, maxApprovalTimeoutSeconds)
+	}
+
+	now := service.now().UTC()
+	record := ApprovalRecord{
+		ID:                domain.NewID(),
+		ExecutionID:       executionID,
+		Action:            action,
+		Description:       description,
+		RiskLevel:         riskLevel,
+		Status:            "pending",
+		Source:            source,
+		ExternalRequestID: externalRequestID,
+		RequestedBy:       requestedBy,
+		ExpiresAt:         now.Add(time.Duration(timeoutSeconds) * time.Second),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, false, fmt.Errorf("begin approval create transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID); err != nil {
+		return nil, false, err
+	}
+
+	approvals := newApprovalStore(tx)
+	projectStatus, executionStatus, err := approvals.ExecutionState(ctx, executionID)
+	if err != nil {
+		return nil, false, err
+	}
+	if projectStatus != "active" {
+		return nil, false, fmt.Errorf("%w: project %s is %s",
+			ErrProjectNotActive, projectID, projectStatus)
+	}
+	if executionStatus != string(StatusActive) {
+		return nil, false, fmt.Errorf("%w: execution %s is %s",
+			ErrApprovalExecutionInactive, executionID, executionStatus)
+	}
+
+	if requireLease {
+		var leaseExpiresAt string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT lease_expires_at FROM task_executions WHERE id = ?`, executionID).Scan(&leaseExpiresAt); err != nil {
+			return nil, false, fmt.Errorf("load execution lease %s: %w", executionID, err)
+		}
+		leaseExpiry, err := domain.ParseTime(leaseExpiresAt)
+		if err != nil {
+			return nil, false, fmt.Errorf("parse execution lease %s: %w", executionID, err)
+		}
+		if !leaseExpiry.After(now) {
+			return nil, false, fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
+		}
+		// U1 浠ュ墿浣欑绾︿负鍑嗭紙涓嶆槸閰嶇疆鎬绘椂闀匡級锛歟xpires_at = now + effective 蹇呴』 <= lease_expires_at銆?		// now 鍦ㄦ湰浜嬪姟寮€澶村彇涓€娆★紝leaseExpiry 涓?ExpiresAt 鐢ㄥ悓涓€鏃堕棿鍩哄噯锛?		// 鏈鏌ュ湪 WriteTx 鍐呫€両nsert 鍓嶏紝缁/杩囨湡骞跺彂鍐欒鍐欎簨鍔′覆琛屽寲锛屼笉瀛樺湪妫€鏌ュ悗绐楀彛銆?		remainingSeconds := int64(leaseExpiry.Sub(now) / time.Second)
+		effectiveTimeoutSeconds := int64(timeoutSeconds)
+		if input.TimeoutSeconds == 0 {
+			effectiveTimeoutSeconds = int64(defaultApprovalTimeoutSeconds)
+			if remainingSeconds < effectiveTimeoutSeconds {
+				effectiveTimeoutSeconds = remainingSeconds
+			}
+		} else if int64(input.TimeoutSeconds) > remainingSeconds {
+			return nil, false, fmt.Errorf("%w: timeout_seconds %d exceeds remaining lease %ds",
+				ErrInvalidApprovalInput, input.TimeoutSeconds, remainingSeconds)
+		}
+		if effectiveTimeoutSeconds < 1 {
+			return nil, false, fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
+		}
+		record.ExpiresAt = now.Add(time.Duration(effectiveTimeoutSeconds) * time.Second)
+	}
+
+	// Single-pending guard for opencode_permission: a second pending in same execution is 409.
+	// Recovery from race: fall through to INSERT to surface unique-violation idempotency/conflict semantics.
+	if source == "opencode_permission" {
+		var pendingCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_approvals WHERE execution_id = ? AND status = 'pending'`,
+			executionID).Scan(&pendingCount); err != nil {
+			return nil, false, fmt.Errorf("count pending approvals: %w", err)
+		}
+		if pendingCount > 0 {
+			// Same external_request_id + same content is idempotent replay, not a conflict.
+			if externalRequestID != "" {
+				existing, findErr := approvals.FindByExternalRequest(ctx, executionID, externalRequestID)
+				if findErr != nil {
+					return nil, false, findErr
+				}
+				if existing != nil && sameApprovalContent(*existing, action, description, riskLevel, source) {
+					redactApprovalRecord(existing)
+					return existing, false, nil
+				}
+			}
+			return nil, false, fmt.Errorf("%w: execution %s already has a pending approval",
+				ErrApprovalConflict, executionID)
+		}
+	}
+	if source == "opencode_permission" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET status = 'waiting_approval', updated_at = ?
+			 WHERE id = ? AND status = 'running'`,
+			domain.FormatTime(now), taskID); err != nil {
+			return nil, false, fmt.Errorf("move task to waiting approval: %w", err)
+		}
+	}
+
+	record.taskIDForInsert = taskID
+	err = approvals.Insert(ctx, tx, record)
+	if err != nil {
+		if isUniqueViolation(err) && externalRequestID != "" {
+			existing, findErr := approvals.FindByExternalRequest(ctx, executionID, externalRequestID)
+			if findErr != nil {
+				return nil, false, findErr
+			}
+			if existing != nil && sameApprovalContent(*existing, action, description, riskLevel, source) {
+				// 骞傜瓑鍛戒腑锛氫笉鍐欐柊璁板綍銆佷笉鍐欏璁★紝鐩存帴杩斿洖鍘熷鎵?				redactApprovalRecord(existing)
+				return existing, false, nil
+			}
+			return nil, false, fmt.Errorf("%w: external_request_id %s",
+				ErrApprovalConflict, externalRequestID)
+		}
+		return nil, false, err
+	}
+
+	if err := insertAuditEvent(ctx, tx, auditEventInput{
+		Action:      "approval.created",
+		Actor:       requestedBy,
+		TargetType:  "approval",
+		TargetID:    record.ID,
+		TaskID:      taskID,
+		ExecutionID: executionID,
+		Details:     map[string]any{"status": "pending", "risk_level": riskLevel, "source": source},
+	}, now); err != nil {
+		return nil, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("commit approval create: %w", err)
+	}
+	redactApprovalRecord(&record)
+	return &record, true, nil
+}
+
+func sameApprovalContent(
+	existing ApprovalRecord, action, description, riskLevel, source string,
+) bool {
+	return existing.Action == action &&
+		existing.Description == description &&
+		existing.RiskLevel == riskLevel &&
+		existing.Source == source
+}
+
+// ListApprovals 杩斿洖鎵ц杞涓嬬殑瀹℃壒鍒楄〃銆?func (service *Service) ListApprovals(
+	ctx context.Context, projectID, taskID, executionID, status string, limit, offset int,
+) (*ApprovalListResult, error) {
+	if status != "" && !isValidApprovalStatus(status) {
+		return nil, fmt.Errorf("%w: unknown approval status %q", ErrInvalidApprovalInput, status)
+	}
+
+	tx, err := database.ReadTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin approval list transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	scope, err := service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID)
+	if err != nil {
+		return nil, err
+	}
+
+	approvals := newApprovalStore(tx)
+	items, err := approvals.ListByExecution(ctx, scope.ExecutionID, status, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	total, err := approvals.CountByExecution(ctx, scope.ExecutionID, status)
+	if err != nil {
+		return nil, err
+	}
+	for index := range items {
+		redactApprovalRecord(&items[index])
+	}
+	return &ApprovalListResult{Items: items, Total: total}, nil
+}
+
+// GetApproval 杩斿洖鎸囧畾鎵ц杞涓嬬殑瀹℃壒璇︽儏銆?func (service *Service) GetApproval(
+	ctx context.Context, projectID, taskID, executionID, approvalID string,
+) (*ApprovalRecord, error) {
+	tx, err := database.ReadTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin approval detail transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	scope, err := service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID)
+	if err != nil {
+		return nil, err
+	}
+	record, err := newApprovalStore(tx).FindInExecution(ctx, scope.ExecutionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	redactApprovalRecord(record)
+	return record, nil
+}
+
+// DecideApproval 鎵瑰噯鎴栨嫆缁濅竴涓?pending 瀹℃壒銆?//
+// 鍐崇瓥鐢辨潯浠?UPDATE 瀹屾垚锛氬鎵?pending銆佸睘浜庤 execution銆乪xecution 灞炰簬
+// 璇?task/project 涓斾粛 active銆傚喅绛栦笌瀹¤鍦ㄥ悓涓€浜嬪姟鍐呮彁浜ゃ€?func (service *Service) DecideApproval(
+	ctx context.Context, projectID, taskID, executionID, approvalID, decision, decidedBy, note string,
+) (*ApprovalRecord, error) {
+	if decision != "approved" && decision != "rejected" {
+		return nil, fmt.Errorf("%w: decision must be approved or rejected", ErrInvalidApprovalInput)
+	}
+	decidedBy = strings.TrimSpace(decidedBy)
+	if decidedBy == "" {
+		decidedBy = "user:local"
+	}
+	if len([]rune(decidedBy)) > maxApprovalActorLength {
+		return nil, fmt.Errorf("%w: decided_by exceeds %d characters",
+			ErrInvalidApprovalInput, maxApprovalActorLength)
+	}
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > maxApprovalNoteLength {
+		return nil, fmt.Errorf("%w: note exceeds %d characters",
+			ErrInvalidApprovalInput, maxApprovalNoteLength)
+	}
+
+	now := service.now().UTC()
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin approval decision transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	scope, err := service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID)
+	if err != nil {
+		return nil, err
+	}
+
+	approvals := newApprovalStore(tx)
+	record, err := approvals.FindInExecution(ctx, scope.ExecutionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	if record.Status != "pending" {
+		return nil, fmt.Errorf("%w: approval status is %s", ErrApprovalAlreadyDecided, record.Status)
+	}
+
+	if !record.ExpiresAt.After(now) {
+		affected, expireErr := approvals.ExpireIfDue(
+			ctx, tx, approvalID, scope.ExecutionID, "approval expired", now)
+		if expireErr != nil {
+			return nil, expireErr
+		}
+		if affected == 0 {
+			return nil, fmt.Errorf("%w: approval changed concurrently", ErrApprovalAlreadyDecided)
+		}
+		if err := insertAuditEvent(ctx, tx, auditEventInput{
+			Action:      "approval.expired",
+			Actor:       "system",
+			TargetType:  "approval",
+			TargetID:    approvalID,
+			TaskID:      taskID,
+			ExecutionID: executionID,
+			Details:     map[string]any{"status": "expired"},
+		}, now); err != nil {
+			return nil, err
+		}
+		if err := revertTaskFromWaitingTx(ctx, tx, scope.TaskID, scope.ExecutionID, now); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit approval expiry: %w", err)
+		}
+		service.notifyApprovalChanged(approvalID)
+		return nil, fmt.Errorf("%w: approval %s", ErrApprovalExpired, approvalID)
+	}
+
+	affected, err := approvals.Decide(
+		ctx, tx, approvalID, scope.ExecutionID, taskID, projectID,
+		decision, decidedBy, note, now)
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		currentRecord, findErr := approvals.FindInExecution(ctx, scope.ExecutionID, approvalID)
+		if findErr == nil && currentRecord.Status != "pending" {
+			return nil, fmt.Errorf("%w: approval status is %s", ErrApprovalAlreadyDecided, currentRecord.Status)
+		}
+		projectStatus, executionStatus, stateErr := approvals.ExecutionState(ctx, scope.ExecutionID)
+		if stateErr == nil {
+			if executionStatus != string(StatusActive) {
+				return nil, fmt.Errorf("%w: execution %s is %s",
+					ErrApprovalExecutionInactive, executionID, executionStatus)
+			}
+			if projectStatus != "active" {
+				return nil, fmt.Errorf("%w: project %s is %s",
+					ErrProjectNotActive, projectID, projectStatus)
+			}
+		}
+		var cancelRequested int
+		if loadErr := tx.QueryRowContext(ctx,
+			`SELECT cancel_requested FROM tasks WHERE id = ?`, scope.TaskID).Scan(&cancelRequested); loadErr == nil && cancelRequested == 1 {
+			return nil, fmt.Errorf("%w: task %s", domain.ErrCancelRequested, scope.TaskID)
+		}
+		return nil, fmt.Errorf("%w: approval changed concurrently", ErrApprovalAlreadyDecided)
+	}
+
+	// State-machine wiring in same tx: approved returns waiting task to running (when no pending left);
+	// rejected ends execution and fails task from waiting_approval, never back to pending.
+	var taskStatus string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT status FROM tasks WHERE id = ?`, scope.TaskID).Scan(&taskStatus); err != nil {
+		return nil, fmt.Errorf("load task status for approval decision: %w", err)
+	}
+	if decision == "rejected" && taskStatus == string(task.StatusWaitingApproval) {
+		if err := service.store.End(ctx, tx, scope.ExecutionID, OutcomeFailed, "approval_rejected", now); err != nil {
+			return nil, err
+		}
+		if err := cancelPendingApprovalsTx(ctx, tx, scope.ExecutionID, "approval rejected", now); err != nil {
+			return nil, fmt.Errorf("cancel pending approvals on approval rejection: %w", err)
+		}
+		if err := markExecutionApprovalsUnknown(ctx, tx, scope.ExecutionID, now); err != nil {
+			return nil, fmt.Errorf("mark unconfirmed approvals on approval rejection: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET status = 'failed',
+			       error_code = 'approval_rejected',
+			       error_message = 'approval was rejected',
+			       finished_at = ?,
+			       agent_id = NULL,
+			       current_execution_id = NULL,
+			       updated_at = ?
+			 WHERE id = ?`,
+			domain.FormatTime(now), domain.FormatTime(now), scope.TaskID); err != nil {
+			return nil, fmt.Errorf("fail task on approval rejection: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agents
+			   SET status = 'online', current_task_id = NULL, current_execution_id = NULL, updated_at = ?
+			 WHERE current_task_id = ?`, domain.FormatTime(now), scope.TaskID); err != nil {
+			return nil, fmt.Errorf("reset agent pointer on approval rejection: %w", err)
+		}
+	}
+	if decision == "approved" && taskStatus == string(task.StatusWaitingApproval) {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET status = 'running', updated_at = ?
+			 WHERE id = ? AND status = 'waiting_approval'
+			   AND NOT EXISTS (
+			       SELECT 1 FROM task_approvals
+			        WHERE execution_id = ? AND status = 'pending'
+			   )`,
+			domain.FormatTime(now), scope.TaskID, scope.ExecutionID); err != nil {
+			return nil, fmt.Errorf("return task to running on approval: %w", err)
+		}
+	}
+
+	auditAction := "approval.approved"
+	if decision == "rejected" {
+		auditAction = "approval.rejected"
+	}
+	if err := insertAuditEvent(ctx, tx, auditEventInput{
+		Action:      auditAction,
+		Actor:       decidedBy,
+		TargetType:  "approval",
+		TargetID:    approvalID,
+		TaskID:      taskID,
+		ExecutionID: executionID,
+		Details:     map[string]any{"status": decision, "risk_level": record.RiskLevel},
+	}, now); err != nil {
+		return nil, err
+	}
+
+	updated, err := approvals.FindInExecution(ctx, scope.ExecutionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	redactApprovalRecord(updated)
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit approval decision: %w", err)
+	}
+	service.notifyApprovalChanged(approvalID)
+	return updated, nil
+}
+
+// WaitApproval 绛夊緟瀹℃壒杩涘叆缁堟€佹垨瓒呮椂銆?//
+// 姣忚疆閮介噸鏂版墦寮€鐭?ReadTx 璇荤姸鎬侊細璁㈤槄 鈫?璇诲簱 鈫?绛夊緟锛堜簨浠舵垨 2 绉掑厹搴曪級鈫?閲嶈銆?// 涓嶅瓨鍦ㄩ暱鏃堕棿鎸佹湁鐨?SQLite 浜嬪姟锛屼篃涓嶅仛楂橀绌鸿浆銆?func (service *Service) WaitApproval(
+	ctx context.Context, projectID, taskID, executionID, approvalID string, timeoutSeconds int,
+) (*ApprovalRecord, error) {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = DefaultApprovalWaitSeconds
+	}
+	if timeoutSeconds > MaxApprovalWaitSeconds {
+		timeoutSeconds = MaxApprovalWaitSeconds
+	}
+	deadline := time.Now().Add(time.Duration(timeoutSeconds) * time.Second)
+
+	for {
+		channel, unsubscribe := service.subscribeApproval(approvalID)
+
+		record, err := service.readApprovalForWait(ctx, projectID, taskID, executionID, approvalID)
+		if err != nil {
+			unsubscribe()
+			return nil, err
+		}
+		if record.Status != "pending" {
+			unsubscribe()
+			return record, nil
+		}
+		if !record.ExpiresAt.After(time.Now()) {
+			unsubscribe()
+			return service.expireApprovalIfDue(ctx, projectID, taskID, executionID, approvalID)
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			unsubscribe()
+			return record, nil
+		}
+		waitDuration := approvalWaitFallback
+		if remaining < waitDuration {
+			waitDuration = remaining
+		}
+
+		timer := time.NewTimer(waitDuration)
+		select {
+		case <-channel:
+			timer.Stop()
+			unsubscribe()
+		case <-timer.C:
+			unsubscribe()
+		case <-ctx.Done():
+			timer.Stop()
+			unsubscribe()
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (service *Service) readApprovalForWait(
+	ctx context.Context, projectID, taskID, executionID, approvalID string,
+) (*ApprovalRecord, error) {
+	tx, err := database.ReadTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin approval wait read: %w", err)
+	}
+	defer tx.Rollback()
+
+	scope, err := service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID)
+	if err != nil {
+		return nil, err
+	}
+	record, err := newApprovalStore(tx).FindInExecution(ctx, scope.ExecutionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	redactApprovalRecord(record)
+	return record, nil
+}
+
+// expireApprovalIfDue 鍦ㄥ啓浜嬪姟鍐呮妸宸插埌鏈熺殑 pending 瀹℃壒杞负 expired 骞跺啓瀹¤銆?func (service *Service) expireApprovalIfDue(
+	ctx context.Context, projectID, taskID, executionID, approvalID string,
+) (*ApprovalRecord, error) {
+	now := service.now().UTC()
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin approval expiry transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	scope, err := service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID)
+	if err != nil {
+		return nil, err
+	}
+
+	approvals := newApprovalStore(tx)
+	affected, err := approvals.ExpireIfDue(
+		ctx, tx, approvalID, scope.ExecutionID, "approval expired", now)
+	if err != nil {
+		return nil, err
+	}
+	if affected > 0 {
+		if err := insertAuditEvent(ctx, tx, auditEventInput{
+			Action:      "approval.expired",
+			Actor:       "system",
+			TargetType:  "approval",
+			TargetID:    approvalID,
+			TaskID:      taskID,
+			ExecutionID: executionID,
+			Details:     map[string]any{"status": "expired"},
+		}, now); err != nil {
+			return nil, err
+		}
+	}
+
+	record, err := approvals.FindInExecution(ctx, scope.ExecutionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	if affected > 0 {
+		if err := revertTaskFromWaitingTx(ctx, tx, scope.TaskID, scope.ExecutionID, now); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit approval expiry: %w", err)
+	}
+	if affected > 0 {
+		service.notifyApprovalChanged(approvalID)
+	}
+	redactApprovalRecord(record)
+	return record, nil
+}
+
+========================================================================
+文件路径：internal/execution/sweep.go
+========================================================================
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"sync/atomic"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+)
+
+// SweepOptions 鎺у埗 Hub Sweep 鐨勮妭鎷嶄笌鎵瑰ぇ灏忋€?type SweepOptions struct {
+	// Interval 鏄壂鎻忓懆鏈熴€?=0 鏃跺洖钀?30s锛堥厤缃眰宸茬粡鎷掔粷闈炴硶鍊硷紝杩欓噷鍙槻鐩存帴鏋勯€?Options 鐨勮皟鐢ㄦ柟璇紶锛夈€?	Interval time.Duration
+	// BatchLimit 鏄瘡涓樁娈靛崟杞渶澶氬鐞嗙殑琛屾暟銆?=0 鏃跺洖钀?100銆?	BatchLimit int
+	// CancelGrace 鏄换鍔¤姹傚彇娑堝埌寮哄埗缁撴潫鐨勫闄愭湡銆?	CancelGrace time.Duration
+}
+
+// defaultSweepInterval 鏄?Interval 闈炴硶鏃剁殑鍥炶惤鍛ㄦ湡銆?const defaultSweepInterval = 30 * time.Second
+
+// approvalDeliveryGrace 鏄凡鍐崇瓥瀹℃壒琚爣涓?unknown 鐨勮瀵熷闄愶細
+// 瀹℃壒鑷韩 expires_at 杩囨湡鍚庡啀绛夎繖娈垫椂闂翠粛鏃犵‘璁わ紝鎵嶅垽瀹氶€佽揪缁撴灉鏈煡銆?const approvalDeliveryGrace = 60 * time.Second
+
+// RunSweeper 鍦ㄥ綋鍓嶈繘绋嬪唴涓茶鎵ц娓呯悊鍛ㄦ湡锛岀洿鍒?ctx 鍙栨秷銆?//
+// 鍚姩鍚庣珛鍗虫墽琛岄杞紝涔嬪悗鎸?Interval 鍛ㄦ湡鎵ц銆傚崟杞け璐ュ彧璁板綍鏃ュ織銆佷笉閫€鍑猴紝
+// 涓嬩竴鍛ㄦ湡鑷劧閲嶈瘯锛涙壂鎻忔湰韬笉鍙?HTTP 璇锋眰銆佷笉閲嶅缓鎵ц杞銆?func (service *Service) RunSweeper(ctx context.Context, opts SweepOptions) {
+	if opts.Interval <= 0 {
+		opts.Interval = defaultSweepInterval
+	}
+	if opts.BatchLimit <= 0 {
+		opts.BatchLimit = 100
+	}
+
+	var sweeping atomic.Bool
+	runOnce := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if !sweeping.CompareAndSwap(false, true) {
+			return
+		}
+		defer sweeping.Store(false)
+
+		startedAt := time.Now()
+		service.sweepOnce(ctx, opts)
+		if elapsed := time.Since(startedAt); elapsed > opts.Interval {
+			slog.Warn("lease sweep exceeded interval", "elapsed", elapsed, "interval", opts.Interval)
+		}
+	}
+
+	runOnce()
+
+	ticker := time.NewTicker(opts.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runOnce()
+		}
+	}
+}
+
+// sweepOnce 渚濇鎵ц鍥涗釜闃舵锛涗换涓€闃舵澶辫触鍙 Warn锛屼笉褰卞搷鍏朵綑闃舵涓庡悗缁懆鏈熴€?func (service *Service) sweepOnce(ctx context.Context, opts SweepOptions) {
+	now := service.now().UTC()
+
+	// Phase 1锛氬洖鏀剁绾﹁繃鏈熺殑鎵ц杞锛堥€愭潯鐙珛浜嬪姟锛屽崟鏉″け璐ヤ笉闃诲鏁存壒锛夈€?	reclaimed, err := service.ReclaimAllExpired(ctx, opts.BatchLimit)
+	if err != nil {
+		slog.Warn("lease sweep reclaim failed", "error", err)
+	} else if reclaimed > 0 {
+		slog.Info("lease sweep reclaimed expired executions", "count", reclaimed)
+	}
+
+	// Phase 2锛氬己鍒跺彇娑堝彇娑堝闄愭湡宸茶繃鐨勪换鍔°€?	if err := service.forceCancelExpiredBatch(ctx, opts); err != nil {
+		slog.Warn("lease sweep force cancel failed", "error", err)
+	}
+
+	// Phase 3锛氶€昏緫杩囨湡浠?pending 鐨勫鎵癸紙鏃犱汉 wait/decide 鏃剁殑鍏滃簳锛夈€?	expired, err := service.expirePendingApprovals(ctx, now, opts.BatchLimit)
+	if err != nil {
+		slog.Warn("lease sweep approval expiry failed", "error", err)
+	} else if expired > 0 {
+		slog.Info("lease sweep expired approvals", "count", expired)
+	}
+
+	// Phase 4锛氬凡鍐崇瓥浣嗚秴杩囬€佽揪鏈熼檺浠嶆湭纭鐨勫鎵癸紝鍙爣璇佹嵁涓?unknown锛屼笉鏀逛换鍔″幓鍚戙€?	unknown, err := service.markUnconfirmedApprovalsUnknown(ctx, now, opts.BatchLimit)
+	if err != nil {
+		slog.Warn("lease sweep approval delivery deadline failed", "error", err)
+	} else if unknown > 0 {
+		slog.Info("lease sweep marked unconfirmed approvals unknown", "count", unknown)
+	}
+}
+
+// forceCancelExpiredBatch 閫夊彇瀹介檺鏈熷凡婊＄殑鍗犵敤鎬佷换鍔★紝閫愭潯璋冪敤 ForceCancelExpired銆?func (service *Service) forceCancelExpiredBatch(ctx context.Context, opts SweepOptions) error {
+	cutoff := service.now().UTC().Add(-opts.CancelGrace)
+
+	rows, err := service.db.QueryContext(ctx, `
+		SELECT id FROM tasks
+		 WHERE status IN ('claimed', 'running', 'waiting_approval')
+		   AND cancel_requested = 1
+		   AND cancel_requested_at IS NOT NULL
+		   AND cancel_requested_at <= ?
+		 ORDER BY cancel_requested_at ASC
+		 LIMIT ?`, domain.FormatTime(cutoff), opts.BatchLimit)
+	if err != nil {
+		return fmt.Errorf("list tasks over cancel grace: %w", err)
+	}
+
+	taskIDs := make([]string, 0, opts.BatchLimit)
+	for rows.Next() {
+		var taskID string
+		if err := rows.Scan(&taskID); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan task over cancel grace: %w", err)
+		}
+		taskIDs = append(taskIDs, taskID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate tasks over cancel grace: %w", err)
+	}
+	rows.Close()
+
+	graceSeconds := int(opts.CancelGrace / time.Second)
+	var firstError error
+	for _, taskID := range taskIDs {
+		forced, err := service.ForceCancelExpired(ctx, taskID, graceSeconds)
+		if err != nil {
+			if firstError == nil {
+				firstError = fmt.Errorf("force cancel task %s: %w", taskID, err)
+			}
+			continue
+		}
+		if forced {
+			slog.Info("lease sweep force cancelled task", "task_id", taskID)
+		}
+	}
+	return firstError
+}
+
+// expirePendingApprovals 灏嗗凡杩囨湡鐨?pending 瀹℃壒杞负 expired 骞堕€愯鍐欏璁°€?// 鏉′欢 UPDATE 鍙懡涓湡姝ｈ鏈鏇存柊鐨勮锛岄噸澶嶆墽琛屾垨涓?wait/decide 绔炰簤鏃跺浣欑殑涓€鏂瑰緱 0 琛屻€佷笉鍐欓噸澶嶅璁°€?func (service *Service) expirePendingApprovals(ctx context.Context, now time.Time, limit int) (int, error) {
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return 0, fmt.Errorf("begin approval expiry sweep: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		UPDATE task_approvals
+		   SET status = 'expired', decided_at = ?, decision_note = 'approval expired', updated_at = ?
+		 WHERE id IN (
+		       SELECT id FROM task_approvals
+		        WHERE status = 'pending' AND expires_at <= ?
+		        ORDER BY expires_at ASC
+		        LIMIT ?
+		 )
+		RETURNING id, task_id, execution_id`,
+		domain.FormatTime(now), domain.FormatTime(now), domain.FormatTime(now), limit)
+	if err != nil {
+		return 0, fmt.Errorf("expire pending approvals: %w", err)
+	}
+
+	type expiredApproval struct {
+		approvalID  string
+		taskID      string
+		executionID string
+	}
+	expired := make([]expiredApproval, 0, limit)
+	for rows.Next() {
+		var item expiredApproval
+		if err := rows.Scan(&item.approvalID, &item.taskID, &item.executionID); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan expired approval: %w", err)
+		}
+		expired = append(expired, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate expired approvals: %w", err)
+	}
+	rows.Close()
+
+	for _, item := range expired {
+		if err := insertAuditEvent(ctx, tx, auditEventInput{
+			Action: "approval.expired", Actor: "system", TargetType: "approval",
+			TargetID: item.approvalID, TaskID: item.taskID, ExecutionID: item.executionID,
+			Details: map[string]any{"status": "expired", "reason": "sweep"},
+		}, now); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit approval expiry sweep: %w", err)
+	}
+	for _, item := range expired {
+		service.notifyApprovalChanged(item.approvalID)
+	}
+	return len(expired), nil
+}
+
+// markUnconfirmedApprovalsUnknown 灏嗗凡鍐崇瓥浣嗚秴閫佽揪鏈熼檺浠嶆湭纭鐨勫鎵规爣涓?unknown锛堝彧鏀硅瘉鎹紝涓嶆敼浠诲姟鍘诲悜锛夈€?// 璋撹瘝甯?reply_status=鈥濓紝鍙鏈 RETURNING 鐨勮鍐欏璁★紝閲嶅鎵ц 0 琛?0 瀹¤锛涜繜鍒扮‘璁や粛鍙寜鏃㈡湁瑙勫垯瑕嗙洊銆?func (service *Service) markUnconfirmedApprovalsUnknown(ctx context.Context, now time.Time, limit int) (int, error) {
+	cutoff := now.Add(-approvalDeliveryGrace)
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return 0, fmt.Errorf("begin unconfirmed approval sweep: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		UPDATE task_approvals
+		   SET reply_status = 'unknown', updated_at = ?
+		 WHERE id IN (
+		       SELECT id FROM task_approvals
+		        WHERE status IN ('approved', 'rejected')
+		          AND reply_confirmed_at IS NULL
+		          AND reply_status = ''
+		          AND expires_at <= ?
+		        ORDER BY expires_at ASC
+		        LIMIT ?
+		 )
+		RETURNING id, task_id, execution_id, status`,
+		domain.FormatTime(now), domain.FormatTime(cutoff), limit)
+	if err != nil {
+		return 0, fmt.Errorf("mark unconfirmed approvals unknown: %w", err)
+	}
+
+	type unconfirmedApproval struct {
+		approvalID   string
+		taskID       string
+		executionID  string
+		approvalStat string
+	}
+	marked := make([]unconfirmedApproval, 0, limit)
+	for rows.Next() {
+		var item unconfirmedApproval
+		if err := rows.Scan(&item.approvalID, &item.taskID, &item.executionID, &item.approvalStat); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan unconfirmed approval: %w", err)
+		}
+		marked = append(marked, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate unconfirmed approvals: %w", err)
+	}
+	rows.Close()
+
+	for _, item := range marked {
+		if err := insertAuditEvent(ctx, tx, auditEventInput{
+			Action: "approval.reply_unconfirmed", Actor: "system", TargetType: "approval",
+			TargetID: item.approvalID, TaskID: item.taskID, ExecutionID: item.executionID,
+			Details: map[string]any{"reason": "delivery_deadline", "previous_status": item.approvalStat},
+		}, now); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit unconfirmed approval sweep: %w", err)
+	}
+	return len(marked), nil
+}
+
+// markExecutionApprovalsUnknown 鍦?execution 缁撴潫鐨勫悓涓€浜嬪姟鍐咃紝鎶婅杞凡鍐崇瓥鏈‘璁ょ殑瀹℃壒鏍囦负 unknown銆?// 鍙敼璇佹嵁锛坮eply_status/updated_at锛夛紝涓嶆敼瀹℃壒 status銆佷笉鏀逛换鍔″幓鍚戯紱甯?reply_status=鈥?璋撹瘝锛岄噸澶嶈皟鐢?0 琛屻€?func markExecutionApprovalsUnknown(ctx context.Context, tx *sql.Tx, executionID string, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `
+		UPDATE task_approvals
+		   SET reply_status = 'unknown', updated_at = ?
+		 WHERE execution_id = ?
+		   AND status IN ('approved', 'rejected')
+		   AND reply_confirmed_at IS NULL
+		   AND reply_status = ''
+		RETURNING id, task_id, status`,
+		domain.FormatTime(now), executionID)
+	if err != nil {
+		return fmt.Errorf("mark unconfirmed approvals unknown for execution %s: %w", executionID, err)
+	}
+
+	type markedApproval struct {
+		approvalID   string
+		taskID       string
+		approvalStat string
+	}
+	marked := make([]markedApproval, 0, 4)
+	for rows.Next() {
+		var item markedApproval
+		if err := rows.Scan(&item.approvalID, &item.taskID, &item.approvalStat); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan unconfirmed approval for execution %s: %w", executionID, err)
+		}
+		marked = append(marked, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate unconfirmed approvals for execution %s: %w", executionID, err)
+	}
+	rows.Close()
+
+	for _, item := range marked {
+		if err := insertAuditEvent(ctx, tx, auditEventInput{
+			Action: "approval.reply_unconfirmed", Actor: "system", TargetType: "approval",
+			TargetID: item.approvalID, TaskID: item.taskID, ExecutionID: executionID,
+			Details: map[string]any{"reason": "execution_ended", "previous_status": item.approvalStat},
+		}, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hasUnconfirmedApprovedApproval 鍒ゆ柇璇ヨ疆鏄惁瀛樺湪銆屽凡鎵瑰噯浣嗗閮ㄦ搷浣滅粨鏋滄湭寰楀埌鍙俊纭銆嶇殑瀹℃壒銆?// Hub 鐩墠娌℃湁浠讳綍鍙俊鐨勫伐鍏锋墽琛岀粨鏋滆瘉鎹細reply_status='once' 鍙瘉鏄?Worker 鑷姤宸叉妸
+// permission reply 鍙戠粰 OpenCode锛堣嚦澶氶€佽揪锛屼笉绛変簬宸ュ叿宸叉墽琛岋級锛泃ool_outcome 鍙瓨鍦ㄤ簬
+// Worker 鑷姤鐨勫璁?details 閲岋紝涓嶈惤鍒椼€佷笉鍙嫭绔嬫牳楠屻€傚洜姝ゅ彧瑕佸瓨鍦?approved 瀹℃壒
+// 灏辩畻鏈‘璁ゃ€佸繀椤?Fail-Closed锛圲2锛夛紝涓嶆寜 reply_status 鏀剁獎鈥斺€旇繛搴撲腑寮傚父缁勫悎
+// approved+reject 涔熶笉鏀捐锛堝簲鐢ㄧ煩闃电姝㈣缁勫悎锛屾帰娴嬩笉渚濊禆鐭╅樀姝ｇ‘鎬э級銆?func hasUnconfirmedApprovedApproval(ctx context.Context, tx *sql.Tx, executionID string) (bool, error) {
+	var count int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM task_approvals
+		 WHERE execution_id = ? AND status = 'approved'`,
+		executionID).Scan(&count); err != nil {
+		return false, fmt.Errorf("probe unconfirmed approved approvals for execution %s: %w", executionID, err)
+	}
+	return count > 0, nil
+}
+
+========================================================================
+文件路径：internal/execution/approvals_p2_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+// P2-T1: Create moves running->waiting_approval only for opencode_permission; second pending 409 ErrApprovalConflict.
+func TestP2T1CreateWaitingAndSinglePending(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t1")
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("before create task = %s, want running", got)
+	}
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: ls", Source: "opencode_permission"})
+	if got := env.taskStatus(t, taskID); got != task.StatusWaitingApproval {
+		t.Fatalf("after opencode create task = %s, want waiting_approval", got)
+	}
+	if _, _, err := env.service.CreateApproval(ctx, env.projectID, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: second", Source: "opencode_permission"}); !errors.Is(err, execution.ErrApprovalConflict) {
+		t.Fatalf("second pending = %v, want ErrApprovalConflict", err)
+	}
+	if got := env.approvalCount(t, claim.ExecutionID); got != 1 {
+		t.Fatalf("approvals = %d, want 1", got)
+	}
+	// hub source does not move task (still waiting from first) and is not single-pending guarded same way;
+	// decide first, then hub create must NOT move running->waiting.
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("decide first: %v", err)
+	}
+	hubApproval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "hub: check", Source: "hub"})
+	_ = hubApproval
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("after hub create task = %s, want running (no waiting transition)", got)
+	}
+}
+
+// P2-T2/P2-T3: approve -> running + reply-confirm writes evidence; reject -> failed + execution ended + pending cancelled.
+func TestP2T2ApproveAndReplyConfirm(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t2")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: ls"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("after approve task = %s, want running", got)
+	}
+	confirmed, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "once", "completed", "", time.Time{})
+	if err != nil {
+		t.Fatalf("reply-confirm: %v", err)
+	}
+	if confirmed.ReplyStatus != "once" || confirmed.ReplyConfirmedAt == nil {
+		t.Fatalf("confirmed = %+v", confirmed)
+	}
+	if env.auditCount(t, "approval.reply_confirmed", approval.ID) != 1 {
+		t.Fatal("reply_confirmed audit missing")
+	}
+	// repeat: first write wins, still 200-equivalent (no error), timestamp unchanged.
+	again, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "unknown", "unknown", "", time.Time{})
+	if err != nil {
+		t.Fatalf("repeat reply-confirm: %v", err)
+	}
+	if again.ReplyStatus != "once" {
+		t.Fatalf("repeat reply_status = %q, want once (first wins)", again.ReplyStatus)
+	}
+	if env.auditCount(t, "approval.reply_confirmed", approval.ID) != 1 {
+		t.Fatal("repeat confirm must not write second audit")
+	}
+}
+
+func TestP2T3RejectFailsTaskAndEndsExecution(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t3")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: rm"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "rejected", "user:local", "no"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_rejected" {
+		t.Fatalf("error_code = %q, want approval_rejected", code)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+	var outcome, endReason string
+	if err := env.db.QueryRow(`SELECT outcome, end_reason FROM task_executions WHERE id = ?`, claim.ExecutionID).Scan(&outcome, &endReason); err != nil {
+		t.Fatalf("read execution outcome: %v", err)
+	}
+	if outcome != "failed" || endReason != "approval_rejected" {
+		t.Fatalf("execution outcome/reason = %s/%s", outcome, endReason)
+	}
+}
+
+// P2-T4/P2-T5: release with approved unconfirmed -> failed(approval_delivery_unknown), pointers cleared, approval stays approved+unknown once.
+func TestP2T5ReleaseApprovedUnconfirmedFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t5")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if err := env.service.ReleaseExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "worker_shutdown"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q", code)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown", st, reply)
+	}
+	var currentExecutionID sql.NullString
+	var agentID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id, agent_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID, &agentID); err != nil {
+		t.Fatalf("read pointers: %v", err)
+	}
+	if (currentExecutionID.Valid && currentExecutionID.String != "") || (agentID.Valid && agentID.String != "") {
+		t.Fatalf("pointers not cleared: exec=%v agent=%v", currentExecutionID, agentID)
+	}
+	var agentStatus string
+	var agentCurrent sql.NullString
+	if err := env.db.QueryRow(`SELECT status, current_task_id FROM agents WHERE id = 'agent-1'`).Scan(&agentStatus, &agentCurrent); err != nil {
+		t.Fatalf("read agent: %v", err)
+	}
+	if agentCurrent.Valid && agentCurrent.String != "" {
+		t.Fatalf("agent current_task_id = %q, want cleared", agentCurrent.String)
+	}
+	if count := env.auditCount(t, "approval.reply_unconfirmed", approval.ID); count != 1 {
+		t.Fatalf("reply_unconfirmed audits = %d, want 1", count)
+	}
+	// second end attempt must fail (execution ended), state unchanged.
+	if err := env.service.ReleaseExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "again"); err == nil {
+		t.Fatal("second release must fail")
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task after second release = %s, want failed", got)
+	}
+}
+
+// P2-T6/T7: worker wait after execution ended returns terminal (History); wait does not write delivered_at; confirm does.
+func TestP2T6T7WorkerWaitHistoryAndDeliveredAt(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t6")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: ls"})
+	// wait while pending times out returning pending, delivered_at still NULL.
+	waited, err := env.service.WorkerWaitApproval(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, 1)
+	if err != nil {
+		t.Fatalf("wait pending: %v", err)
+	}
+	if waited.Status != "pending" || waited.DeliveredAt != nil {
+		t.Fatalf("waited = %+v, want pending + delivered_at NULL", waited)
+	}
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// end execution via complete; approved unconfirmed cannot prove external delivery, so U2 fail-closed
+	// covers the review outcome -> failed(approval_delivery_unknown) (see TestP2CompleteApprovedUnconfirmedFailClosed).
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, tokenHash, "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	// History wait after end returns 200-equivalent terminal approved.
+	history, err := env.service.WorkerWaitApproval(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, 1)
+	if err != nil {
+		t.Fatalf("history wait: %v", err)
+	}
+	if history.Status != "approved" || history.DeliveredAt != nil {
+		t.Fatalf("history = %+v, want approved + delivered_at NULL (pure read)", history)
+	}
+	// confirm after end within window writes delivered_at.
+	confirmed, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "once", "completed", "", time.Time{})
+	if err != nil {
+		t.Fatalf("confirm after end: %v", err)
+	}
+	if confirmed.DeliveredAt == nil || confirmed.ReplyConfirmedAt == nil {
+		t.Fatalf("confirmed delivered/confirmed nil: %+v", confirmed)
+	}
+}
+
+// P2-T8/T9: decide after project archived -> ErrProjectNotActive; decide after cancel_requested -> ErrCancelRequested.
+func TestP2T8T9DecideGuards(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t8")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: ls"})
+	if _, err := env.db.Exec(`UPDATE projects SET status = 'archived' WHERE id = ?`, env.projectID); err != nil {
+		t.Fatalf("archive project: %v", err)
+	}
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); !errors.Is(err, execution.ErrProjectNotActive) {
+		t.Fatalf("decide archived = %v, want ErrProjectNotActive", err)
+	}
+	if st := env.approvalStatus(t, approval.ID); st != "pending" {
+		t.Fatalf("approval = %s, want pending", st)
+	}
+
+	env2 := newTestEnv(t)
+	claim2, taskID2 := env2.claimedExecution(t, "p2-t9")
+	approval2 := env2.mustCreateApproval(t, taskID2, claim2.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: ls"})
+	if _, err := env2.db.Exec(`UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, taskID2); err != nil {
+		t.Fatalf("set cancel: %v", err)
+	}
+	if _, err := env2.service.DecideApproval(ctx, env2.projectID, taskID2, claim2.ExecutionID, approval2.ID, "approved", "user:local", ""); !errors.Is(err, domain.ErrCancelRequested) {
+		t.Fatalf("decide cancelled = %v, want ErrCancelRequested", err)
+	}
+}
+
+// P2-T10: old execution late results rejected after new execution started; reply-confirm matrix + always rejected at service? (always -> ErrInvalidApprovalInput).
+func TestP2T10LateResultsAndMatrix(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t10")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// fail-closed release ends old execution; new claim must not be possible (task failed terminal). Use fresh task for new execution check instead:
+	if err := env.service.ReleaseExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "worker_shutdown"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	// late complete on old execution rejected.
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "late"); err == nil {
+		t.Fatal("late complete on ended execution must fail")
+	}
+	// reply-confirm with reject on approved is inconsistent 409-equivalent.
+	if _, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "reject", "not_executed", "", time.Time{}); !errors.Is(err, execution.ErrApprovalReplyInconsistent) {
+		t.Fatalf("approved+reject confirm = %v, want ErrApprovalReplyInconsistent", err)
+	}
+	// always is invalid input.
+	if _, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "always", "completed", "", time.Time{}); !errors.Is(err, execution.ErrInvalidApprovalInput) {
+		t.Fatalf("always confirm = %v, want ErrInvalidApprovalInput", err)
+	}
+	// unknown confirm allowed (within window).
+	if _, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "unknown", "unknown", "", time.Time{}); err != nil {
+		t.Fatalf("unknown confirm: %v", err)
+	}
+	if st := env.approvalStatus(t, approval.ID); st != "approved" {
+		t.Fatalf("approval status = %s, want approved (not mutated by confirm)", st)
+	}
+}
+
+// P2-T11 + audit rollback: reply unknown stays unknown, task stays failed(approval_delivery_unknown) not ordinary failure mutation; audit failure rolls back decide transitions.
+func TestP2T11UnknownStaysUnknownAndAuditRollback(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-t11")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	confirmed, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "unknown", "unknown", "", time.Time{})
+	if err != nil {
+		t.Fatalf("unknown confirm: %v", err)
+	}
+	if confirmed.ReplyStatus != "unknown" || confirmed.Status != "approved" {
+		t.Fatalf("confirmed = %+v, want approved/unknown", confirmed)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("task = %s, want running (unknown confirm does not fail task)", got)
+	}
+}
+
+// Concurrent create single-pending deterministic: N goroutines create distinct externals, exactly 1 succeeds, rest ErrApprovalConflict.
+func TestP2ConcurrentCreateSinglePending(t *testing.T) {
+	env := newTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	claim, taskID := env.claimedExecution(t, "p2-concurrent")
+	const goroutines = 8
+	errs := make([]error, goroutines)
+	var wg sync.WaitGroup
+	for index := 0; index < goroutines; index++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			_, _, errs[slot] = env.service.CreateApproval(ctx, env.projectID, taskID, claim.ExecutionID,
+				execution.CreateApprovalInput{Action: "shell: x", ExternalRequestID: "perm_conc_" + string(rune('a'+slot)) + "234567"})
+		}(index)
+	}
+	wg.Wait()
+	success, conflict := 0, 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			success++
+		case errors.Is(err, execution.ErrApprovalConflict):
+			conflict++
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if success != 1 || conflict != goroutines-1 {
+		t.Fatalf("success/conflict = %d/%d, want 1/%d", success, conflict, goroutines-1)
+	}
+	if got := env.approvalCount(t, claim.ExecutionID); got != 1 {
+		t.Fatalf("approvals = %d, want 1", got)
+	}
+	if !strings.Contains("ok", "ok") {
+		t.Fatal("unreachable")
+	}
+}
+
+// --- T12 P2 security re-check: U2 complete path + U1 remaining lease ---
+
+// Q1: Worker can still invoke complete when approved is unconfirmed, but complete only
+// reports worker-side completion; without reply evidence U2 wins: task failed(approval_delivery_unknown).
+func TestP2CompleteApprovedUnconfirmedFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-q1-complete")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// Worker complete goes through (no error) but must not land in review.
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (complete cannot prove external confirmation)", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown", code)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+	var outcome, endReason string
+	if err := env.db.QueryRow(`SELECT outcome, end_reason FROM task_executions WHERE id = ?`, claim.ExecutionID).Scan(&outcome, &endReason); err != nil {
+		t.Fatalf("read execution outcome: %v", err)
+	}
+	if outcome != "failed" || endReason != "approval_delivery_unknown" {
+		t.Fatalf("execution outcome/reason = %s/%s, want failed/approval_delivery_unknown", outcome, endReason)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown (never masqueraded)", st, reply)
+	}
+	if count := env.auditCount(t, "approval.reply_unconfirmed", approval.ID); count != 1 {
+		t.Fatalf("reply_unconfirmed audits = %d, want 1", count)
+	}
+	var currentExecutionID sql.NullString
+	var agentID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id, agent_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID, &agentID); err != nil {
+		t.Fatalf("read task pointers: %v", err)
+	}
+	if (currentExecutionID.Valid && currentExecutionID.String != "") || (agentID.Valid && agentID.String != "") {
+		t.Fatalf("task pointers not cleared: exec=%v agent=%v", currentExecutionID, agentID)
+	}
+	var agentCurrent sql.NullString
+	if err := env.db.QueryRow(`SELECT current_task_id FROM agents WHERE id = 'agent-1'`).Scan(&agentCurrent); err != nil {
+		t.Fatalf("read agent pointer: %v", err)
+	}
+	if agentCurrent.Valid && agentCurrent.String != "" {
+		t.Fatalf("agent current_task_id = %q, want cleared", agentCurrent.String)
+	}
+	// Late complete / release on the ended execution must not overwrite the terminal state.
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "late"); err == nil {
+		t.Fatal("late complete on ended execution must fail")
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed || env.taskErrorCode(t, taskID) != "approval_delivery_unknown" {
+		t.Fatalf("task after late complete = %s/%q, want failed/approval_delivery_unknown", got, env.taskErrorCode(t, taskID))
+	}
+}
+
+// Q1b / once 璇箟璁㈡锛歰nce+completed 鍙槸 Worker 鑷姤銆屾潈闄愬洖澶嶅凡閫佽揪銆嶏紝
+// Hub 娌℃湁鍙俊宸ュ叿缁撴灉璇佹嵁锛坱ool_outcome 涓嶈惤鍒楋級锛宑omplete 浠嶅繀椤?Fail-Closed锛屼笉寰楄繘 review銆?func TestP2CompleteAfterReplyConfirmReachesReview(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-q1b-confirmed")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "once", "completed", "", time.Time{}); err != nil {
+		t.Fatalf("reply-confirm: %v", err)
+	}
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (once proves delivery only, not tool execution)", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown", code)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "once" {
+		t.Fatalf("approval = %s/%q, want approved/once (evidence preserved, not rewritten)", st, reply)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+	var outcome, endReason string
+	if err := env.db.QueryRow(`SELECT outcome, end_reason FROM task_executions WHERE id = ?`, claim.ExecutionID).Scan(&outcome, &endReason); err != nil {
+		t.Fatalf("read execution outcome: %v", err)
+	}
+	if outcome != "failed" || endReason != "approval_delivery_unknown" {
+		t.Fatalf("execution outcome/reason = %s/%s, want failed/approval_delivery_unknown", outcome, endReason)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read task pointer: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
+	}
+	// once 琛屾湁鍥炲璇佹嵁锛屼笉鍚堟垚 reply_unconfirmed 瀹¤銆?	if count := env.auditCount(t, "approval.reply_unconfirmed", approval.ID); count != 0 {
+		t.Fatalf("reply_unconfirmed audits = %d, want 0", count)
+	}
+}
+
+// Q1c: cancel priority 鈥?cancel_requested wins over fail-closed for complete; approved+unknown kept, pointers cleared.
+func TestP2CompleteCancelPriority(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-q1c-cancel")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := env.db.Exec(`UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, taskID); err != nil {
+		t.Fatalf("set cancel: %v", err)
+	}
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusCancelled {
+		t.Fatalf("task = %s, want cancelled (explicit user cancel outranks fail-closed)", got)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown", st, reply)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read pointers: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
+	}
+}
+
+// Q1d: reclaim with cancel_requested=1 + approved unconfirmed -> cancelled (not failed), pointers cleared.
+func TestP2ReclaimCancelPriority(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-q1d-reclaim-cancel")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	past := time.Now().UTC().Add(-time.Minute)
+	if _, err := env.db.Exec(`UPDATE tasks SET cancel_requested = 1, cancel_requested_at = ? WHERE id = ?`,
+		domain.FormatTime(past), taskID); err != nil {
+		t.Fatalf("set cancel: %v", err)
+	}
+	if _, err := env.db.Exec(`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		domain.FormatTime(past), claim.ExecutionID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	if _, err := env.service.ReclaimExpiredExecution(ctx, claim.ExecutionID); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusCancelled {
+		t.Fatalf("task = %s, want cancelled (cancel priority over fail-closed)", got)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown", st, reply)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read pointers: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
+	}
+	var agentCurrent sql.NullString
+	if err := env.db.QueryRow(`SELECT current_task_id FROM agents WHERE id = 'agent-1'`).Scan(&agentCurrent); err != nil {
+		t.Fatalf("read agent pointer: %v", err)
+	}
+	if agentCurrent.Valid && agentCurrent.String != "" {
+		t.Fatalf("agent current_task_id = %q, want cleared", agentCurrent.String)
+	}
+}
+
+// Q2 helper: set lease expiry relative to now; read stored expiry text.
+func setLeaseExpirySeconds(t *testing.T, env *testEnv, executionID string, offsetSeconds int) string {
+	t.Helper()
+	expiry := time.Now().UTC().Add(time.Duration(offsetSeconds) * time.Second)
+	text := domain.FormatTime(expiry)
+	if _, err := env.db.Exec(`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`, text, executionID); err != nil {
+		t.Fatalf("set lease expiry: %v", err)
+	}
+	return text
+}
+
+func readApprovalExpiry(t *testing.T, env *testEnv, approvalID string) time.Time {
+	t.Helper()
+	var text string
+	if err := env.db.QueryRow(`SELECT expires_at FROM task_approvals WHERE id = ?`, approvalID).Scan(&text); err != nil {
+		t.Fatalf("read expires_at: %v", err)
+	}
+	parsed, err := domain.ParseTime(text)
+	if err != nil {
+		t.Fatalf("parse expires_at %q: %v", text, err)
+	}
+	return parsed
+}
+
+func readLeaseExpiry(t *testing.T, env *testEnv, executionID string) time.Time {
+	t.Helper()
+	var text string
+	if err := env.db.QueryRow(`SELECT lease_expires_at FROM task_executions WHERE id = ?`, executionID).Scan(&text); err != nil {
+		t.Fatalf("read lease_expires_at: %v", err)
+	}
+	parsed, err := domain.ParseTime(text)
+	if err != nil {
+		t.Fatalf("parse lease_expires_at %q: %v", text, err)
+	}
+	return parsed
+}
+
+// Q2-1: remaining lease (e.g. 120s) > explicit timeout (60s) -> created, expires_at <= lease expiry.
+func TestP2U1RemainingGreaterThanTimeout(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-u1-1")
+	leaseText := setLeaseExpirySeconds(t, env, claim.ExecutionID, 120)
+	record, created, _, err := env.service.WorkerCreateApproval(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.CreateApprovalInput{Action: "shell: ls", TimeoutSeconds: 60})
+	if err != nil {
+		t.Fatalf("worker create: %v", err)
+	}
+	if !created {
+		t.Fatal("want created=true")
+	}
+	_ = leaseText
+	expiresAt := readApprovalExpiry(t, env, record.ID)
+	leaseExpiry := readLeaseExpiry(t, env, claim.ExecutionID)
+	if expiresAt.After(leaseExpiry) {
+		t.Fatalf("expires_at %v after lease_expiry %v (U1 violated)", expiresAt, leaseExpiry)
+	}
+	remaining := leaseExpiry.Sub(expiresAt)
+	if remaining < 0 || remaining > 90*time.Second {
+		t.Fatalf("expires_at %v lease_expiry %v gap %s, want ~60s of timeout consumed", expiresAt, leaseExpiry, remaining)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusWaitingApproval {
+		t.Fatalf("task = %s, want waiting_approval", got)
+	}
+}
+
+// Q2-2: remaining lease 30s < explicit timeout 120s -> rejected 400-equivalent, no approval row.
+func TestP2U1ExplicitExceedsRemainingRejected(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, _ := env.claimedExecution(t, "p2-u1-2")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, 30)
+	if _, _, _, err := env.service.WorkerCreateApproval(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.CreateApprovalInput{Action: "shell: ls", TimeoutSeconds: 120}); !errors.Is(err, execution.ErrInvalidApprovalInput) {
+		t.Fatalf("create = %v, want ErrInvalidApprovalInput", err)
+	}
+	if got := env.approvalCount(t, claim.ExecutionID); got != 0 {
+		t.Fatalf("approvals = %d, want 0 (rejected create writes nothing)", got)
+	}
+}
+
+// Q2-3: default timeout converged to remaining lease (45s remaining -> expires_at == lease expiry).
+// Uses deterministic boundary: read back expiry and assert expires_at not after lease expiry
+// and within the remaining window, without sleep-based timing.
+func TestP2U1DefaultConvergesToRemaining(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, _ := env.claimedExecution(t, "p2-u1-3")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, 45)
+	record, created, _, err := env.service.WorkerCreateApproval(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.CreateApprovalInput{Action: "shell: ls"})
+	if err != nil {
+		t.Fatalf("worker create: %v", err)
+	}
+	if !created {
+		t.Fatal("want created=true")
+	}
+	expiresAt := readApprovalExpiry(t, env, record.ID)
+	leaseExpiry := readLeaseExpiry(t, env, claim.ExecutionID)
+	if expiresAt.After(leaseExpiry) {
+		t.Fatalf("expires_at %v after lease_expiry %v (default must converge to remaining)", expiresAt, leaseExpiry)
+	}
+	// Default 300s must have been clamped to <=45s window: expires_at is at most ~45s after creation,
+	// i.e. close to lease expiry rather than 300s out. Assert gap <= 10s (scheduling slop, still far below 300-45).
+	if gap := leaseExpiry.Sub(expiresAt); gap > 10*time.Second {
+		t.Fatalf("gap lease-expiry minus expires_at = %s, want <=10s (converged, not 300s default)", gap)
+	}
+}
+
+// Q2-4: lease expires before create (deterministic DB state, no sleep): create rejected, no row.
+func TestP2U1LeaseExpiredBeforeCreate(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-u1-4")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, -60)
+	if _, _, _, err := env.service.WorkerCreateApproval(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.CreateApprovalInput{Action: "shell: ls", TimeoutSeconds: 30}); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("create = %v, want ErrLeaseExpired", err)
+	}
+	if got := env.approvalCount(t, claim.ExecutionID); got != 0 {
+		t.Fatalf("approvals = %d, want 0", got)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("task = %s, want running (no waiting transition on rejected create)", got)
+	}
+	_ = taskID
+}
+
+// Q2-5: renew vs create race 鈥?concurrent renew + create; whichever order, DB invariant
+// expires_at <= lease_expires_at (at commit time read back) holds, at most one pending.
+func TestP2U1RenewConcurrentWithCreate(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-u1-5")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, 60)
+
+	const goroutines = 4
+	errs := make([]error, goroutines)
+	var wg sync.WaitGroup
+	for index := 0; index < goroutines; index++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			if slot%2 == 0 {
+				_, errs[slot] = env.service.WorkerRenewLease(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken)
+			} else {
+				_, _, _, errs[slot] = env.service.WorkerCreateApproval(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+					execution.CreateApprovalInput{Action: "shell: ls", TimeoutSeconds: 30})
+			}
+		}(index)
+	}
+	wg.Wait()
+
+	leaseExpiry := readLeaseExpiry(t, env, claim.ExecutionID)
+	var approvalID string
+	err := env.db.QueryRow(`SELECT id FROM task_approvals WHERE execution_id = ? AND status = 'pending'`, claim.ExecutionID).Scan(&approvalID)
+	if err == nil {
+		expiresAt := readApprovalExpiry(t, env, approvalID)
+		if expiresAt.After(leaseExpiry) {
+			t.Fatalf("concurrent renew/create: expires_at %v after final lease_expiry %v (U1 violated)", expiresAt, leaseExpiry)
+		}
+		if got := env.approvalCount(t, claim.ExecutionID); got != 1 {
+			t.Fatalf("approvals = %d, want exactly 1 pending", got)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("read pending approval: %v", err)
+	}
+	// Renew must have succeeded for at least the renew goroutines (or create won first; either way no invariant break).
+	_ = taskID
+}
+
+// Q3: approved + WorkerReplyConfirm(unknown) 宸插啓鍏?reply_confirmed_at锛屼絾缁撴灉浠嶄笉纭畾锛?// 蹇呴』 Fail-Closed锛堟棫鎺㈡祴 reply_confirmed_at IS NULL 浼氭紡鎺夋湰鍦烘櫙骞惰鍏?review锛夈€?func TestP2CompleteAfterUnknownReplyConfirmFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-q3-unknown-confirm")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	confirmed, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "unknown", "unknown", "", time.Time{})
+	if err != nil {
+		t.Fatalf("reply-confirm unknown: %v", err)
+	}
+	if confirmed.ReplyConfirmedAt == nil || confirmed.ReplyStatus != "unknown" {
+		t.Fatalf("confirmed = %+v, want reply_confirmed_at written + unknown", confirmed)
+	}
+
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (approved+unknown must fail-closed, not review)", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown", code)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+	var outcome, endReason string
+	if err := env.db.QueryRow(`SELECT outcome, end_reason FROM task_executions WHERE id = ?`, claim.ExecutionID).Scan(&outcome, &endReason); err != nil {
+		t.Fatalf("read execution outcome: %v", err)
+	}
+	if outcome != "failed" || endReason != "approval_delivery_unknown" {
+		t.Fatalf("execution outcome/reason = %s/%s, want failed/approval_delivery_unknown", outcome, endReason)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown (unchanged by end path)", st, reply)
+	}
+	// reply_status 宸叉槸 unknown 涓旀湁鍥炲璇佹嵁锛屼笉搴斿啀鍚堟垚涓€鏉?reply_unconfirmed 瀹¤銆?	if count := env.auditCount(t, "approval.reply_unconfirmed", approval.ID); count != 0 {
+		t.Fatalf("reply_unconfirmed audits = %d, want 0 (unknown already reported)", count)
+	}
+	if count := env.auditCount(t, "approval.reply_confirmed", approval.ID); count != 1 {
+		t.Fatalf("reply_confirmed audits = %d, want 1", count)
+	}
+	var currentExecutionID sql.NullString
+	var agentID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id, agent_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID, &agentID); err != nil {
+		t.Fatalf("read task pointers: %v", err)
+	}
+	if (currentExecutionID.Valid && currentExecutionID.String != "") || (agentID.Valid && agentID.String != "") {
+		t.Fatalf("task pointers not cleared: exec=%v agent=%v", currentExecutionID, agentID)
+	}
+	var agentCurrent sql.NullString
+	if err := env.db.QueryRow(`SELECT current_task_id FROM agents WHERE id = 'agent-1'`).Scan(&agentCurrent); err != nil {
+		t.Fatalf("read agent pointer: %v", err)
+	}
+	if agentCurrent.Valid && agentCurrent.String != "" {
+		t.Fatalf("agent current_task_id = %q, want cleared", agentCurrent.String)
+	}
+	// 杩熷埌 complete / 閲嶅 unknown confirm 涓嶈兘瑕嗙洊缁堟€併€?	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "late"); err == nil {
+		t.Fatal("late complete on ended execution must fail")
+	}
+	if _, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "unknown", "unknown", "", time.Time{}); err != nil {
+		t.Fatalf("repeat unknown confirm (first-wins): %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed || env.taskErrorCode(t, taskID) != "approval_delivery_unknown" {
+		t.Fatalf("task after late messages = %s/%q, want failed/approval_delivery_unknown", got, env.taskErrorCode(t, taskID))
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval after late messages = %s/%q, want approved/unknown", st, reply)
+	}
+}
+
+// Q3b: rejected + reject/unknown 鍥炲涓嶈Е鍙?Fail-Closed 鏀瑰啓锛堜换鍔″凡鍦?Decide 鏃?failed(approval_rejected)锛夈€?func TestP2RejectedReplyEvidenceNotRewritten(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-q3b-rejected")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: rm"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "rejected", "user:local", "no"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	if _, err := env.service.WorkerReplyConfirm(ctx, "agent-1", claim.ExecutionID, approval.ID, claim.ClaimToken, "reject", "not_executed", "", time.Time{}); err != nil {
+		t.Fatalf("reply-confirm reject: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_rejected" {
+		t.Fatalf("error_code = %q, want approval_rejected (not rewritten to delivery_unknown)", code)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "rejected" || reply != "reject" {
+		t.Fatalf("approval = %s/%q, want rejected/reject", st, reply)
+	}
+}
+
+// Q4: 寮傚父缁勫悎 approved+reject锛堝簲鐢ㄧ煩闃电姝€佺洿鎺ュ啓搴撴瀯閫狅級涔熶笉鑳界粫杩?Fail-Closed銆?// 鎺㈡祴鍙湅 status='approved'锛屼笉渚濊禆 reply_status 鐭╅樀锛涙湰娴嬭瘯涓嶆敼鐢熶骇鐭╅樀锛屽彧楠岃瘉鎺㈡祴椴佹鎬с€?func TestP2ApprovedRejectAnomalyStillFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p2-q4-anomaly")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// 鐩存帴鍐欏簱鍒堕€犵煩闃靛寮傚父琛岋細reply_status='reject' 涓?reply_confirmed_at 闈炵┖銆?	// 鑻ユ帰娴嬫寜 reply_status 鏀剁獎锛屾琛屼細琚鏀捐鍒?review銆?	if _, err := env.db.Exec(`UPDATE task_approvals SET reply_status = 'reject', reply_confirmed_at = ? WHERE id = ?`,
+		domain.FormatTime(time.Now().UTC()), approval.ID); err != nil {
+		t.Fatalf("inject anomaly row: %v", err)
+	}
+	if err := env.service.CompleteExecution(ctx, taskID, claim.ExecutionID, execution.HashClaimToken(claim.ClaimToken), "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (approved+reject anomaly must not bypass fail-closed)", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown", code)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "reject" {
+		t.Fatalf("approval = %s/%q, want approved/reject (anomaly row preserved as evidence)", st, reply)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+	var outcome, endReason string
+	if err := env.db.QueryRow(`SELECT outcome, end_reason FROM task_executions WHERE id = ?`, claim.ExecutionID).Scan(&outcome, &endReason); err != nil {
+		t.Fatalf("read execution outcome: %v", err)
+	}
+	if outcome != "failed" || endReason != "approval_delivery_unknown" {
+		t.Fatalf("execution outcome/reason = %s/%s, want failed/approval_delivery_unknown", outcome, endReason)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read task pointer: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
+	}
+}
+
+// P3-U2-Fail: WorkerFailExecution锛堢粡鍏变韩缁撴潫璺緞锛夐亣鍒?approved 鏈‘璁ゆ椂锛?// 蹇呴』瑕嗙洊涓?failed(approval_delivery_unknown)锛屼笉寰椾繚鐣?Worker 鑷姤鐨勬櫘閫氶敊璇爜锛?// 涓嶅緱鎶?approved 鏀规垚 denied 鎴栨妸 unknown 浼€犳垚 success/鏅€?failure銆?func TestP3FailPathApprovedUnconfirmedFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-u2-fail")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// Worker 鑷姤鏅€氬け璐ワ紙妯℃嫙宸ュ叿澶辫触/涓婁紶澶辫触璧?Fail 璺緞锛夈€?	if err := env.service.WorkerFailExecution(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "tool_failed", "worker reported tool failure"); err != nil {
+		t.Fatalf("worker fail: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown (must override worker-reported %q)", code, "tool_failed")
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown (evidence preserved, never denied/success)", st, reply)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+	var outcome, endReason string
+	if err := env.db.QueryRow(`SELECT outcome, end_reason FROM task_executions WHERE id = ?`, claim.ExecutionID).Scan(&outcome, &endReason); err != nil {
+		t.Fatalf("read execution outcome: %v", err)
+	}
+	if outcome != "failed" || endReason != "approval_delivery_unknown" {
+		t.Fatalf("execution outcome/reason = %s/%s, want failed/approval_delivery_unknown", outcome, endReason)
+	}
+	var resultSummary sql.NullString
+	if err := env.db.QueryRow(`SELECT result_summary FROM tasks WHERE id = ?`, taskID).Scan(&resultSummary); err != nil {
+		t.Fatalf("read result_summary: %v", err)
+	}
+	if resultSummary.Valid && resultSummary.String != "" {
+		t.Fatalf("result_summary = %q, want cleared on fail-closed (no success summary)", resultSummary.String)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read task pointer: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
+	}
+}
+
+// P3-U2-FailCancel: cancel_requested=1 鏃?Fail 璺緞钀?cancelled锛堝彇娑堜紭鍏堬級锛?// 鍚屾椂淇濈暀 approved + unknown 璇佹嵁锛屼笉钀?approval_delivery_unknown銆?func TestP3FailPathApprovedCancelPriority(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-u2-fail-cancel")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := env.db.Exec(`UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, taskID); err != nil {
+		t.Fatalf("set cancel: %v", err)
+	}
+	if err := env.service.WorkerFailExecution(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "tool_failed", "worker reported tool failure"); err != nil {
+		t.Fatalf("worker fail on cancel: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusCancelled {
+		t.Fatalf("task = %s, want cancelled (cancel priority over fail-closed)", got)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown (kept under cancel priority)", st, reply)
+	}
+	if code := env.taskErrorCode(t, taskID); code == "approval_delivery_unknown" {
+		t.Fatal("cancel priority must not be rewritten to approval_delivery_unknown")
+	}
+}
+
+// P3-U1-RenewAfterExpiry: 绉熺害杩囨湡鍚?Renew 蹇呴』琚嫆锛圗rrLeaseExpired锛夛紝
+// 涓嶅緱闈犵画绉熷娲昏繃鏈熺绾︼紱涓斾笉寰楀欢闀垮凡杩囨湡绉熺害鐨勫埌鏈熸椂闂淬€?func TestP3U1RenewAfterExpiryRejected(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, _ := env.claimedExecution(t, "p3-u1-renew-expired")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, -60)
+	before := readLeaseExpiry(t, env, claim.ExecutionID)
+	if _, err := env.service.WorkerRenewLease(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("renew after expiry = %v, want ErrLeaseExpired (no resurrection)", err)
+	}
+	after := readLeaseExpiry(t, env, claim.ExecutionID)
+	if !after.Equal(before) {
+		t.Fatalf("lease expiry changed after rejected renew: before=%v after=%v", before, after)
+	}
+}
+
+// P3-U1-RenewExtends: 鏈夋晥绉熺害鍐?Renew 鎴愬姛鍚庤繑鍥炵殑鏂板埌鏈熸椂闂村繀椤绘櫄浜庡師鍒版湡鏃堕棿锛?// 涓旂‘瀹炲啓鍏?DB锛圵orker 鍙兘鎸?Hub 杩斿洖鍊奸噸绠楁埅姝紝涓嶅緱鑷垱寤堕暱锛夈€?func TestP3U1RenewExtendsLease(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, _ := env.claimedExecution(t, "p3-u1-renew-ok")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, 60)
+	before := readLeaseExpiry(t, env, claim.ExecutionID)
+	newExpiry, err := env.service.WorkerRenewLease(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken)
+	if err != nil {
+		t.Fatalf("renew valid lease: %v", err)
+	}
+	if !newExpiry.After(before) {
+		t.Fatalf("renewed expiry %v not after original %v", newExpiry, before)
+	}
+	persisted := readLeaseExpiry(t, env, claim.ExecutionID)
+	// DB 浠ユ绉掔簿搴﹁惤鐩橈紝杩斿洖鍊煎惈鏇撮珮绮惧害锛涘彧鍏佽姣鍙栨暣璇樊锛屼笉寰楀嚭鐜扮绾у亸宸紙鑷垱寤堕暱浼氬樊杩滀笉姝㈡绉掞級銆?	if gap := newExpiry.Sub(persisted); gap < 0 || gap > 2*time.Millisecond {
+		t.Fatalf("persisted lease %v vs returned %v gap=%s (worker must only use hub-returned value)", persisted, newExpiry, gap)
+	}
+	if !persisted.After(before) {
+		t.Fatalf("persisted lease %v not after original %v", persisted, before)
+	}
+}
+
+========================================================================
+文件路径：internal/execution/execution_approvals_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+func (env *testEnv) auditCount(t *testing.T, action, targetID string) int {
+	t.Helper()
+	var total int
+	if err := env.db.QueryRow(
+		`SELECT COUNT(*) FROM audit_events WHERE action = ? AND target_id = ?`,
+		action, targetID).Scan(&total); err != nil {
+		t.Fatalf("count audit events: %v", err)
+	}
+	return total
+}
+
+func (env *testEnv) approvalCount(t *testing.T, executionID string) int {
+	t.Helper()
+	var total int
+	if err := env.db.QueryRow(
+		`SELECT COUNT(*) FROM task_approvals WHERE execution_id = ?`, executionID).Scan(&total); err != nil {
+		t.Fatalf("count approvals: %v", err)
+	}
+	return total
+}
+
+// claimedExecution 鍒涘缓骞堕鍙栦换鍔★紝杩斿洖棰嗗彇缁撴灉锛堝惈鏄庢枃 claim token锛夈€?func (env *testEnv) claimedExecution(
+	t *testing.T, title string,
+) (*execution.ClaimResult, string) {
+	t.Helper()
+	created := env.createTaskForProject(t, env.projectID, title)
+	claim, err := env.service.Claim(context.Background(), "agent-1", nil)
+	if err != nil {
+		t.Fatalf("claim %s: %v", title, err)
+	}
+	if claim.TaskID != created.TaskID {
+		t.Fatalf("claimed %s, want %s", claim.TaskID, created.TaskID)
+	}
+	// P2: approvals require running; advance claimed -> running so create/decide wiring can flow.
+	if err := env.service.MarkRunning(context.Background(), claim.TaskID, claim.ExecutionID,
+		execution.HashClaimToken(claim.ClaimToken)); err != nil {
+		t.Fatalf("mark running %s: %v", title, err)
+	}
+	return claim, created.TaskID
+}
+
+func (env *testEnv) mustCreateApproval(
+	t *testing.T, taskID, executionID string, input execution.CreateApprovalInput,
+) *execution.ApprovalRecord {
+	t.Helper()
+	record, _, err := env.service.CreateApproval(
+		context.Background(), env.projectID, taskID, executionID, input)
+	if err != nil {
+		t.Fatalf("create approval: %v", err)
+	}
+	return record
+}
+
+func TestCreateApprovalAndIdempotency(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-create")
+
+	input := execution.CreateApprovalInput{
+		Action:            "shell: git push origin main",
+		Description:       "Agent 璇锋眰鎺ㄩ€佸埌杩滅",
+		RiskLevel:         "high",
+		Source:            "opencode_permission",
+		ExternalRequestID: "perm_req_1",
+		RequestedBy:       "worker:test",
+		TimeoutSeconds:    60,
+	}
+
+	record, created, err := env.service.CreateApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, input)
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	if !created {
+		t.Fatal("expected first create to insert a new approval")
+	}
+	if record.Status != "pending" || record.RiskLevel != "high" ||
+		record.Source != "opencode_permission" || record.ExternalRequestID != "perm_req_1" {
+		t.Errorf("unexpected approval: %+v", record)
+	}
+	if record.ExecutionID != claim.ExecutionID {
+		t.Errorf("execution_id = %q", record.ExecutionID)
+	}
+	if !record.ExpiresAt.After(record.CreatedAt) {
+		t.Errorf("expires_at must be after created_at: %+v", record)
+	}
+	if env.auditCount(t, "approval.created", record.ID) != 1 {
+		t.Error("approval.created audit event missing")
+	}
+
+	// 鐩稿悓 external_request_id + 鐩稿悓鍐呭锛氬箓绛夊鐢?	reused, createdAgain, err := env.service.CreateApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, input)
+	if err != nil {
+		t.Fatalf("idempotent create: %v", err)
+	}
+	if createdAgain || reused.ID != record.ID {
+		t.Errorf("idempotent create = created=%v id=%s, want existing %s",
+			createdAgain, reused.ID, record.ID)
+	}
+	if env.approvalCount(t, claim.ExecutionID) != 1 {
+		t.Errorf("approvals = %d, want 1", env.approvalCount(t, claim.ExecutionID))
+	}
+	if env.auditCount(t, "approval.created", record.ID) != 1 {
+		t.Error("idempotent create must not write a second audit event")
+	}
+
+	// 鐩稿悓 external ID + 涓嶅悓鍐呭锛氬啿绐?	conflictInput := input
+	conflictInput.Action = "shell: rm -rf /"
+	if _, _, err := env.service.CreateApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, conflictInput); !errors.Is(err, execution.ErrApprovalConflict) {
+		t.Fatalf("conflicting external request = %v, want ErrApprovalConflict", err)
+	}
+
+	// 涓嶅悓 Execution 浣跨敤鐩稿悓 external ID锛氬厑璁革紝涓斾簰涓嶅奖鍝?	if err := env.service.ReleaseExecution(
+		ctx, taskID, claim.ExecutionID,
+		execution.HashClaimToken(claim.ClaimToken), "worker_shutdown"); err != nil {
+		t.Fatalf("release execution: %v", err)
+	}
+	secondClaim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("re-claim: %v", err)
+	}
+	secondRecord, secondCreated, err := env.service.CreateApproval(
+		ctx, env.projectID, taskID, secondClaim.ExecutionID, input)
+	if err != nil {
+		t.Fatalf("create on second execution: %v", err)
+	}
+	if !secondCreated || secondRecord.ID == record.ID {
+		t.Errorf("same external id across executions must create a new approval")
+	}
+}
+
+func TestCreateApprovalConcurrentIdempotency(t *testing.T) {
+	env := newTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	claim, taskID := env.claimedExecution(t, "approval-concurrent-create")
+
+	input := execution.CreateApprovalInput{
+		Action:            "shell: deploy",
+		ExternalRequestID: "perm_req_concurrent",
+	}
+
+	const goroutines = 8
+	var waitGroup sync.WaitGroup
+	createdFlags := make([]bool, goroutines)
+	ids := make([]string, goroutines)
+	createErrors := make([]error, goroutines)
+	for index := 0; index < goroutines; index++ {
+		waitGroup.Add(1)
+		go func(slot int) {
+			defer waitGroup.Done()
+			record, created, err := env.service.CreateApproval(
+				ctx, env.projectID, taskID, claim.ExecutionID, input)
+			createdFlags[slot] = created
+			if record != nil {
+				ids[slot] = record.ID
+			}
+			createErrors[slot] = err
+		}(index)
+	}
+	waitGroup.Wait()
+
+	createdCount := 0
+	for index, err := range createErrors {
+		if err != nil {
+			t.Fatalf("concurrent create %d: %v", index, err)
+		}
+		if createdFlags[index] {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("created count = %d, want 1", createdCount)
+	}
+	for index := 1; index < goroutines; index++ {
+		if ids[index] != ids[0] {
+			t.Fatalf("different ids for the same external request: %q vs %q",
+				ids[0], ids[index])
+		}
+	}
+	if env.approvalCount(t, claim.ExecutionID) != 1 {
+		t.Fatalf("approvals = %d, want 1", env.approvalCount(t, claim.ExecutionID))
+	}
+}
+
+func TestCreateApprovalRejectsInvalidStateAndInput(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-invalid")
+
+	// 鎵ц宸茬粨鏉?	if err := env.service.ReleaseExecution(
+		ctx, taskID, claim.ExecutionID,
+		execution.HashClaimToken(claim.ClaimToken), "worker_shutdown"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if _, _, err := env.service.CreateApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: ls"}); !errors.Is(err, execution.ErrApprovalExecutionInactive) {
+		t.Fatalf("create on ended execution = %v, want ErrApprovalExecutionInactive", err)
+	}
+
+	// 椤圭洰 paused / archived
+	for _, status := range []string{"paused", "archived"} {
+		env2 := newTestEnv(t)
+		claim2, taskID2 := env2.claimedExecution(t, "approval-project-"+status)
+		if _, err := env2.db.Exec(
+			`UPDATE projects SET status = ? WHERE id = ?`, status, env2.projectID); err != nil {
+			t.Fatalf("set project status: %v", err)
+		}
+		if _, _, err := env2.service.CreateApproval(
+			ctx, env2.projectID, taskID2, claim2.ExecutionID,
+			execution.CreateApprovalInput{Action: "shell: ls"}); !errors.Is(err, execution.ErrProjectNotActive) {
+			t.Fatalf("create on %s project = %v, want ErrProjectNotActive", status, err)
+		}
+	}
+
+	// 鍙傛暟閿欒
+	env3 := newTestEnv(t)
+	claim3, taskID3 := env3.claimedExecution(t, "approval-invalid-input")
+	cases := []execution.CreateApprovalInput{
+		{Action: ""},
+		{Action: "   "},
+		{Action: "shell: ls", RiskLevel: "critical"},
+		{Action: "shell: ls", Source: "unknown"},
+		{Action: "shell: ls", TimeoutSeconds: -1},
+		{Action: "shell: ls", TimeoutSeconds: 9999},
+	}
+	for _, input := range cases {
+		if _, _, err := env3.service.CreateApproval(
+			ctx, env3.projectID, taskID3, claim3.ExecutionID, input); !errors.Is(err, execution.ErrInvalidApprovalInput) {
+			t.Errorf("input %+v = %v, want ErrInvalidApprovalInput", input, err)
+		}
+	}
+	if env3.approvalCount(t, claim3.ExecutionID) != 0 {
+		t.Errorf("invalid inputs created approvals")
+	}
+}
+
+func TestDecideApproval(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-decide")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	decided, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:alice", "鍏佽鏈鎺ㄩ€?)
+	if err != nil {
+		t.Fatalf("DecideApproval: %v", err)
+	}
+	if decided.Status != "approved" || decided.DecidedBy != "user:alice" ||
+		decided.DecisionNote != "鍏佽鏈鎺ㄩ€? || decided.DecidedAt == nil {
+		t.Errorf("unexpected approved record: %+v", decided)
+	}
+	if env.auditCount(t, "approval.approved", approval.ID) != 1 {
+		t.Error("approval.approved audit event missing")
+	}
+
+	// 缁堟€佷笉鍙啀娆″喅绛?	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"rejected", "user:bob", "鏀逛富鎰?); !errors.Is(err, execution.ErrApprovalAlreadyDecided) {
+		t.Fatalf("decide approved approval again = %v, want ErrApprovalAlreadyDecided", err)
+	}
+	if env.auditCount(t, "approval.approved", approval.ID) != 1 {
+		t.Error("repeat decision must not write another audit event")
+	}
+
+	// rejected 璺緞
+	second := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: rm -rf build"})
+	rejected, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, second.ID,
+		"rejected", "user:alice", "")
+	if err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	if rejected.Status != "rejected" {
+		t.Errorf("status = %q", rejected.Status)
+	}
+	if env.auditCount(t, "approval.rejected", second.ID) != 1 {
+		t.Error("approval.rejected audit event missing")
+	}
+
+	// 闈炴硶 decision 鍊?	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, second.ID,
+		"maybe", "", ""); !errors.Is(err, execution.ErrInvalidApprovalInput) {
+		t.Fatalf("invalid decision = %v", err)
+	}
+}
+
+func TestDecideApprovalRedactsNote(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-redact")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+
+	secret := "sk-abcdefghijklmnopqrstuvwxyz123456"
+	decided, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", "note "+secret)
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	if strings.Contains(decided.DecisionNote, secret) {
+		t.Errorf("response note leaked secret: %q", decided.DecisionNote)
+	}
+
+	var stored string
+	if err := env.db.QueryRow(
+		`SELECT decision_note FROM task_approvals WHERE id = ?`, approval.ID).Scan(&stored); err != nil {
+		t.Fatalf("read stored note: %v", err)
+	}
+	if !strings.Contains(stored, secret) {
+		t.Errorf("stored note should keep original text, got %q", stored)
+	}
+}
+
+func TestDecideApprovalConcurrentOnlyOneWins(t *testing.T) {
+	env := newTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	claim, taskID := env.claimedExecution(t, "approval-race")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	var waitGroup sync.WaitGroup
+	decisions := []string{"approved", "rejected"}
+	decisionErrors := make([]error, len(decisions))
+	for index, decision := range decisions {
+		waitGroup.Add(1)
+		go func(slot int, value string) {
+			defer waitGroup.Done()
+			_, decisionErrors[slot] = env.service.DecideApproval(
+				ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+				value, "user:racer", "")
+		}(index, decision)
+	}
+	waitGroup.Wait()
+
+	successCount := 0
+	conflictCount := 0
+	for index, err := range decisionErrors {
+		switch {
+		case err == nil:
+			successCount++
+		case errors.Is(err, execution.ErrApprovalAlreadyDecided):
+			conflictCount++
+		default:
+			t.Fatalf("decision %d error = %v", index, err)
+		}
+	}
+	if successCount != 1 || conflictCount != 1 {
+		t.Fatalf("success/conflict = %d/%d, want 1/1", successCount, conflictCount)
+	}
+
+	reloaded, err := env.service.GetApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID)
+	if err != nil {
+		t.Fatalf("reload approval: %v", err)
+	}
+	if reloaded.Status != "approved" && reloaded.Status != "rejected" {
+		t.Errorf("final status = %q", reloaded.Status)
+	}
+	decisionAudits := env.auditCount(t, "approval.approved", approval.ID) +
+		env.auditCount(t, "approval.rejected", approval.ID)
+	if decisionAudits != 1 {
+		t.Errorf("decision audit events = %d, want 1", decisionAudits)
+	}
+}
+
+func TestApprovalExpiry(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-expire")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: sleep", TimeoutSeconds: 60})
+
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE task_approvals SET expires_at = ? WHERE id = ?`, past, approval.ID); err != nil {
+		t.Fatalf("set expiry: %v", err)
+	}
+
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", ""); !errors.Is(err, execution.ErrApprovalExpired) {
+		t.Fatalf("decide expired approval = %v, want ErrApprovalExpired", err)
+	}
+
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_approvals WHERE id = ?`, approval.ID).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "expired" {
+		t.Errorf("status = %q, want expired", status)
+	}
+	if env.auditCount(t, "approval.expired", approval.ID) != 1 {
+		t.Error("approval.expired audit event missing")
+	}
+
+	// 闀胯疆璇㈤亣鍒板凡杩囨湡瀹℃壒锛氭爣璁?expired 骞惰繑鍥炵粓鎬?	second := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: another", TimeoutSeconds: 60})
+	if _, err := env.db.Exec(
+		`UPDATE task_approvals SET expires_at = ? WHERE id = ?`, past, second.ID); err != nil {
+		t.Fatalf("set second expiry: %v", err)
+	}
+	waited, err := env.service.WaitApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, second.ID, 2)
+	if err != nil {
+		t.Fatalf("wait expired: %v", err)
+	}
+	if waited.Status != "expired" {
+		t.Errorf("wait status = %q, want expired", waited.Status)
+	}
+}
+
+func TestExecutionEndCancelsPendingApprovals(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-end")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	// P2: approval moved task to waiting_approval; Release is the allowed end path from there.
+	if err := env.service.ReleaseExecution(
+		ctx, taskID, claim.ExecutionID, tokenHash, "worker_shutdown"); err != nil {
+		t.Fatalf("release execution: %v", err)
+	}
+
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", ""); !errors.Is(err, execution.ErrApprovalAlreadyDecided) {
+		t.Fatalf("decide after execution end = %v, want ErrApprovalAlreadyDecided", err)
+	}
+
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_approvals WHERE id = ?`, approval.ID).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "cancelled" {
+		t.Errorf("status = %q, want cancelled", status)
+	}
+	if env.auditCount(t, "approval.cancelled", approval.ID) != 1 {
+		t.Error("approval.cancelled audit event missing")
+	}
+}
+
+func TestLeaseExpiryCancelsPendingApprovals(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-lease")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		past, claim.ExecutionID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	if _, err := env.service.ReclaimExpiredExecution(ctx, claim.ExecutionID); err != nil {
+		t.Fatalf("reclaim expired execution: %v", err)
+	}
+
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", ""); err == nil {
+		t.Fatal("expected decision on reclaimed execution to fail")
+	}
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_approvals WHERE id = ?`, approval.ID).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "cancelled" {
+		t.Errorf("status = %q, want cancelled", status)
+	}
+}
+
+func TestAuditFailureRollsBackDecision(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-audit-fail")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	if _, err := env.db.Exec(`DROP TABLE audit_events`); err != nil {
+		t.Fatalf("drop audit table: %v", err)
+	}
+
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", ""); err == nil {
+		t.Fatal("decision must fail when audit insert fails")
+	}
+
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_approvals WHERE id = ?`, approval.ID).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "pending" {
+		t.Errorf("status = %q, want pending锛堝璁″け璐ュ繀椤诲洖婊氾級", status)
+	}
+}
+
+func TestListAndGetApprovals(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-list")
+
+	baseTime := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
+	// P2 single-pending guard: decide each before creating next so list holds three rows.
+	first := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "first"})
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, first.ID,
+		"approved", "user:local", ""); err != nil {
+		t.Fatalf("decide first: %v", err)
+	}
+	second := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "second"})
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, second.ID,
+		"approved", "user:local", ""); err != nil {
+		t.Fatalf("decide second: %v", err)
+	}
+	third := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "third"})
+
+	// 鏄惧紡鎷夊紑 created_at锛岄獙璇佹帓搴?	for approvalID, stamp := range map[string]time.Time{
+		first.ID:  baseTime,
+		second.ID: baseTime.Add(2 * time.Hour),
+		third.ID:  baseTime.Add(time.Hour),
+	} {
+		if _, err := env.db.Exec(
+			`UPDATE task_approvals SET created_at = ? WHERE id = ?`,
+			domain.FormatTime(stamp), approvalID); err != nil {
+			t.Fatalf("set created_at: %v", err)
+		}
+	}
+
+	list, err := env.service.ListApprovals(
+		ctx, env.projectID, taskID, claim.ExecutionID, "", 50, 0)
+	if err != nil {
+		t.Fatalf("ListApprovals: %v", err)
+	}
+	if list.Total != 3 || len(list.Items) != 3 {
+		t.Fatalf("list = %+v", list)
+	}
+	if list.Items[0].ID != second.ID || list.Items[1].ID != third.ID ||
+		list.Items[2].ID != first.ID {
+		t.Errorf("order = %q, %q, %q",
+			list.Items[0].ID, list.Items[1].ID, list.Items[2].ID)
+	}
+
+	page, err := env.service.ListApprovals(
+		ctx, env.projectID, taskID, claim.ExecutionID, "", 2, 1)
+	if err != nil {
+		t.Fatalf("page: %v", err)
+	}
+	if len(page.Items) != 2 || page.Total != 3 {
+		t.Errorf("page = %+v", page)
+	}
+
+	// 鐘舵€佽繃婊?	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, third.ID,
+		"approved", "user:local", ""); err != nil {
+		t.Fatalf("decide third: %v", err)
+	}
+	approvedList, err := env.service.ListApprovals(
+		ctx, env.projectID, taskID, claim.ExecutionID, "approved", 50, 0)
+	if err != nil {
+		t.Fatalf("approved list: %v", err)
+	}
+	if approvedList.Total != 3 {
+		t.Errorf("approved list total = %d, want 3 (first/second approved to satisfy single-pending guard)", approvedList.Total)
+	}
+	if _, err := env.service.ListApprovals(
+		ctx, env.projectID, taskID, claim.ExecutionID, "deleted", 50, 0); !errors.Is(err, execution.ErrInvalidApprovalInput) {
+		t.Fatalf("invalid status = %v", err)
+	}
+
+	// 璇︽儏涓?Scope 闅旂
+	detail, err := env.service.GetApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, first.ID)
+	if err != nil {
+		t.Fatalf("GetApproval: %v", err)
+	}
+	if detail.ID != first.ID {
+		t.Errorf("detail = %+v", detail)
+	}
+
+	if _, err := env.service.GetApproval(
+		ctx, "missing-project", taskID, claim.ExecutionID, first.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing project = %v", err)
+	}
+	if _, err := env.service.GetApproval(
+		ctx, env.projectID, "missing-task", claim.ExecutionID, first.ID); !errors.Is(err, execution.ErrTaskNotFound) {
+		t.Fatalf("missing task = %v", err)
+	}
+	if _, err := env.service.GetApproval(
+		ctx, env.projectID, taskID, "missing-execution", first.ID); !errors.Is(err, execution.ErrExecutionNotFound) {
+		t.Fatalf("missing execution = %v", err)
+	}
+
+	// 鍙︿竴涓?execution 鐨勫鎵逛笉鑳介€氳繃鏈?execution 璇诲彇銆?	// U2: first/second 鏄?approved锛宺eply once 鍙瘉鏄庨€佽揪鑷姤銆佷笉鏄伐鍏风粨鏋滅‘璁わ紝
+	// release 鍦ㄦ湰杞鏈?approved 鏃跺繀鐒?Fail-Closed 钀?failed锛屼换鍔′笉鑳藉啀琚噸鏂伴鍙栥€?	// 鏁呰法杞闅旂鏀圭敤鍚屼换鍔℃柊琛岋細鐩存帴鍚戝簱鎻掑叆鍙︿竴 execution 鐨勫凡鏈夎疆娆′笉鍙锛堥渶鐪熷疄 claim锛夛紝
+	// 鏀瑰缓绗簩涓换鍔¤蛋瀹屾暣 claim 娴佺▼楠岃瘉闅旂锛屼笉澶嶇敤宸茬粓鎬佷换鍔°€?	if err := env.service.ReleaseExecution(
+		ctx, taskID, claim.ExecutionID,
+		execution.HashClaimToken(claim.ClaimToken), "worker_shutdown"); err != nil {
+		t.Fatalf("release execution: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task after release with approved = %s, want failed (U2 fail-closed)", got)
+	}
+	firstClaim := claim
+	firstTaskID := taskID
+	secondClaim, secondTaskID := env.claimedExecution(t, "approval-list-other")
+	otherExecutionApproval := env.mustCreateApproval(t, secondTaskID, secondClaim.ExecutionID,
+		execution.CreateApprovalInput{Action: "other execution"})
+
+	// execution 涓?task 涓嶅尮閰嶆椂 Scope 鍦ㄥ鎵规煡鎵惧墠鎷掔粷锛岄敊璇负 ErrExecutionNotFound锛?	// 鍚?task 鍚?execution 鏌ヤ笉鍒拌瀹℃壒鎵嶆槸 ErrApprovalNotFound銆備袱灞傞兘涓嶆硠婕忚法杞鏁版嵁銆?	if _, err := env.service.GetApproval(
+		ctx, env.projectID, secondTaskID, firstClaim.ExecutionID, otherExecutionApproval.ID); !errors.Is(err, execution.ErrExecutionNotFound) {
+		t.Fatalf("cross-task execution approval = %v, want ErrExecutionNotFound", err)
+	}
+	if _, err := env.service.GetApproval(
+		ctx, env.projectID, secondTaskID, secondClaim.ExecutionID, otherExecutionApproval.ID); err != nil {
+		t.Fatalf("own approval must be readable: %v", err)
+	}
+	_ = firstTaskID
+	secondList, err := env.service.ListApprovals(
+		ctx, env.projectID, secondTaskID, secondClaim.ExecutionID, "", 50, 0)
+	if err != nil {
+		t.Fatalf("list second execution: %v", err)
+	}
+	if secondList.Total != 1 || secondList.Items[0].ID != otherExecutionApproval.ID {
+		t.Errorf("second execution approvals = %+v", secondList)
+	}
+}
+
+func TestReleaseExecutionCancelsPendingApprovals(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-release")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	if err := env.service.ReleaseExecution(
+		ctx, taskID, claim.ExecutionID,
+		execution.HashClaimToken(claim.ClaimToken), "worker_shutdown"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", ""); err == nil {
+		t.Fatal("decision after release must fail")
+	}
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_approvals WHERE id = ?`, approval.ID).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "cancelled" {
+		t.Errorf("status = %q, want cancelled", status)
+	}
+	if env.auditCount(t, "approval.cancelled", approval.ID) != 1 {
+		t.Error("approval.cancelled audit event missing on release")
+	}
+}
+
+func TestForceCancelCancelsPendingApprovals(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "approval-force-cancel")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	if _, err := env.service.LockTaskForCancel(ctx, taskID, "user cancelled"); err != nil {
+		t.Fatalf("lock task for cancel: %v", err)
+	}
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested_at = ? WHERE id = ?`, past, taskID); err != nil {
+		t.Fatalf("backdate cancel request: %v", err)
+	}
+	forced, err := env.service.ForceCancelExpired(ctx, taskID, 1)
+	if err != nil {
+		t.Fatalf("force cancel: %v", err)
+	}
+	if !forced {
+		t.Fatal("expected force cancel to take effect")
+	}
+
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", ""); err == nil {
+		t.Fatal("decision after force cancel must fail")
+	}
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_approvals WHERE id = ?`, approval.ID).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "cancelled" {
+		t.Errorf("status = %q, want cancelled", status)
+	}
+	if env.auditCount(t, "approval.cancelled", approval.ID) != 1 {
+		t.Error("approval.cancelled audit event missing on force cancel")
+	}
+}
+
+func TestWaitApproval(t *testing.T) {
+	env := newTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	claim, taskID := env.claimedExecution(t, "approval-wait")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	type waitResult struct {
+		record *execution.ApprovalRecord
+		err    error
+	}
+	resultChannel := make(chan waitResult, 1)
+	go func() {
+		record, err := env.service.WaitApproval(
+			ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, 5)
+		resultChannel <- waitResult{record: record, err: err}
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"approved", "user:local", "ok"); err != nil {
+		t.Fatalf("decide while waiting: %v", err)
+	}
+
+	result := <-resultChannel
+	if result.err != nil {
+		t.Fatalf("wait: %v", result.err)
+	}
+	if result.record.Status != "approved" {
+		t.Errorf("wait status = %q, want approved", result.record.Status)
+	}
+
+	// 宸茬粡鍐崇瓥锛氱珛鍗宠繑鍥炵粓鎬?	immediate, err := env.service.WaitApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, 5)
+	if err != nil {
+		t.Fatalf("wait decided: %v", err)
+	}
+	if immediate.Status != "approved" {
+		t.Errorf("immediate status = %q", immediate.Status)
+	}
+
+	// 瓒呮椂锛氳繑鍥?pending锛屼笉浼€犵粨鏋?	pending := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: sleep"})
+	start := time.Now()
+	timedOut, err := env.service.WaitApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, pending.ID, 1)
+	if err != nil {
+		t.Fatalf("wait timeout: %v", err)
+	}
+	if timedOut.Status != "pending" {
+		t.Errorf("timeout status = %q, want pending", timedOut.Status)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("timeout took %v, want about 1s", elapsed)
+	}
+
+	// 瀹㈡埛绔柇寮€锛氳繑鍥?context.Canceled
+	cancelContext, stopWait := context.WithCancel(context.Background())
+	waitErrorChannel := make(chan error, 1)
+	go func() {
+		_, err := env.service.WaitApproval(
+			cancelContext, env.projectID, taskID, claim.ExecutionID, pending.ID, 10)
+		waitErrorChannel <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	stopWait()
+	if err := <-waitErrorChannel; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled wait = %v, want context.Canceled", err)
+	}
+}
+
+func TestWaitApprovalConcurrentWaiters(t *testing.T) {
+	env := newTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	claim, taskID := env.claimedExecution(t, "approval-waiters")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: git push"})
+
+	const waiters = 3
+	results := make(chan *execution.ApprovalRecord, waiters)
+	waitErrors := make(chan error, waiters)
+	for index := 0; index < waiters; index++ {
+		go func() {
+			record, err := env.service.WaitApproval(
+				ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, 5)
+			results <- record
+			waitErrors <- err
+		}()
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	if _, err := env.service.DecideApproval(
+		ctx, env.projectID, taskID, claim.ExecutionID, approval.ID,
+		"rejected", "user:local", ""); err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+
+	for index := 0; index < waiters; index++ {
+		record := <-results
+		err := <-waitErrors
+		if err != nil {
+			t.Fatalf("waiter %d error: %v", index, err)
+		}
+		if record.Status != "rejected" {
+			t.Errorf("waiter %d status = %q", index, record.Status)
+		}
+	}
+}

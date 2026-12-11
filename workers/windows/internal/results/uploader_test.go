@@ -593,3 +593,52 @@ func saveTestArtifact(
 	}
 	return artifactID, checksum
 }
+
+// P3-03: Unregister/CancelExecution 只取消本 execution 的上传 context，
+// 不影响其他 execution；在途取消不误报成功，事件保留可重试。
+func TestUploaderCancelExecutionIsolation(t *testing.T) {
+	store := testStore(t, StoreConfig{})
+	executionA := beginTestExecution(t, store)
+	executionB := beginTestExecution(t, store)
+	appendTestLog(t, store, executionA, "a-log")
+	appendTestLog(t, store, executionB, "b-log")
+	reporter := &fakeReporter{}
+	uploader := newTestUploader(t, store, reporter)
+	if err := uploader.Register(executionA, "token-a"); err != nil {
+		t.Fatalf("register A: %v", err)
+	}
+	if err := uploader.Register(executionB, "token-b"); err != nil {
+		t.Fatalf("register B: %v", err)
+	}
+	execCtxA, _ := uploader.execContextFor(executionA)
+	if execCtxA == nil {
+		t.Fatal("per-execution context must exist after Register")
+	}
+	uploader.CancelExecution(executionA)
+	if execCtxA.Err() == nil {
+		t.Fatal("CancelExecution must cancel this execution context")
+	}
+	if err := uploader.ProcessOnce(execCtxA, executionA, "token-a"); err == nil {
+		t.Fatal("cancelled per-execution context must not report upload success")
+	}
+	statsA, err := store.Stats(executionA)
+	if err != nil {
+		t.Fatalf("stats A: %v", err)
+	}
+	if statsA.Uploaded != 0 {
+		t.Fatalf("A uploaded=%d, want 0 after cancel (no false success)", statsA.Uploaded)
+	}
+	// B 不受影响：可正常上报。
+	if err := uploader.ProcessOnce(context.Background(), executionB, "token-b"); err != nil {
+		t.Fatalf("process B after A cancel: %v", err)
+	}
+	statsB, err := store.Stats(executionB)
+	if err != nil {
+		t.Fatalf("stats B: %v", err)
+	}
+	if statsB.Pending+statsB.Uploading != 0 {
+		t.Fatalf("B pending=%d uploading=%d, want drained", statsB.Pending, statsB.Uploading)
+	}
+	uploader.Unregister(executionA)
+	uploader.Unregister(executionB)
+}

@@ -11,5 +11,10 @@
   "lease_renew_seconds": 60,
   "git_path": "git",
   "git_timeout_seconds": 15,
-  "max_concurrency": 1
+  "max_concurrency": 1,
+  "opencode_path": "opencode",
+  "default_model": "provider/model",
+  "supported_models": ["provider/model"],
+  "run_timeout_seconds": 1800,
+  "expected_opencode_version": ""
 }

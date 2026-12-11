@@ -101,6 +101,57 @@ func TestArtifactPolicyRejectsSymlinkedFile(t *testing.T) {
 	}
 }
 
+// P3-13: Windows Junction/Reparse 目录下的文件必须被拒绝（真实路径逃逸或非普通文件组件）。
+func TestArtifactPolicyRejectsJunctionEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeTestFile(t, outside, "secret.txt", "outside content")
+	junctionPath := filepath.Join(root, "junction")
+	if err := os.Mkdir(junctionPath, 0o700); err != nil {
+		t.Fatalf("mkdir junction placeholder: %v", err)
+	}
+	if err := os.RemoveAll(junctionPath); err != nil {
+		t.Fatalf("remove placeholder: %v", err)
+	}
+	linked := false
+	for _, cmdName := range []string{"mklink"} {
+		_ = cmdName
+		break
+	}
+	// 使用 os.Symlink 创建目录链接；Windows 上目录 symlink 同样是 reparse point，
+	// ResolveRealPath 应解析到 outside 并按逃逸拒绝。无权限时跳过（环境限制，非 PASS）。
+	if err := os.Symlink(outside, junctionPath); err != nil {
+		t.Skipf("directory symlink/junction not available: %v", err)
+	}
+	linked = true
+	_ = linked
+	policy, err := NewArtifactPolicy(root, "", 0)
+	if err != nil {
+		t.Fatalf("new policy: %v", err)
+	}
+	if _, err := policy.CollectFile("test_result", "junction/secret.txt", nil); !errors.Is(err, ErrArtifactRejected) && !errors.Is(err, ErrArtifactChanged) {
+		t.Fatalf("junction escape was not rejected: %v", err)
+	}
+}
+
+// P3-13: DataDir 与 ProjectRoot 交叉时，DataDir 内文件不可读（已有覆盖点上显式交叉断言）。
+func TestArtifactPolicyRejectsDataDirCrossing(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "worker-data")
+	writeTestFile(t, root, "worker-data/state.json", "{}")
+	writeTestFile(t, root, "src/code.go", "package x")
+	policy, err := NewArtifactPolicy(root, dataDir, 0)
+	if err != nil {
+		t.Fatalf("new policy: %v", err)
+	}
+	if _, err := policy.CollectFile("test_result", "worker-data/state.json", nil); !errors.Is(err, ErrArtifactRejected) {
+		t.Fatalf("data-dir file was not rejected: %v", err)
+	}
+	if _, err := policy.CollectFile("test_result", "src/code.go", nil); err != nil {
+		t.Fatalf("project file must still collect: %v", err)
+	}
+}
+
 func TestArtifactPolicyRejectsOversizedFile(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "big.bin", strings.Repeat("x", 1024))

@@ -150,6 +150,43 @@ func TestConcurrentHeartbeatAndSnapshot(t *testing.T) {
 	waitGroup.Wait()
 }
 
+// P3-09: Snapshot 时间指针深拷贝——外部修改不得污染 Manager 内部状态。
+func TestSnapshotDeepCopiesTimePointers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "worker-state.json")
+	manager, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := manager.BeginExecution("worker-1", "exec-1", "task-1", "D:/project"); err != nil {
+		t.Fatalf("BeginExecution: %v", err)
+	}
+	baseTime := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
+	if err := manager.MarkHeartbeat(baseTime); err != nil {
+		t.Fatalf("MarkHeartbeat: %v", err)
+	}
+	if err := manager.SetLeaseExpiresAt(baseTime.Add(5 * time.Minute)); err != nil {
+		t.Fatalf("SetLeaseExpiresAt: %v", err)
+	}
+	if err := manager.MarkRenew(baseTime); err != nil {
+		t.Fatalf("MarkRenew: %v", err)
+	}
+	snapshot := manager.Snapshot()
+	mutated := baseTime.Add(24 * time.Hour)
+	*snapshot.LastHeartbeatAt = mutated
+	*snapshot.LastRenewAt = mutated
+	*snapshot.LeaseExpiresAt = mutated
+	fresh := manager.Snapshot()
+	if !fresh.LastHeartbeatAt.Equal(baseTime) {
+		t.Fatalf("LastHeartbeatAt polluted: %v", fresh.LastHeartbeatAt)
+	}
+	if !fresh.LastRenewAt.Equal(baseTime) {
+		t.Fatalf("LastRenewAt polluted: %v", fresh.LastRenewAt)
+	}
+	if !fresh.LeaseExpiresAt.Equal(baseTime.Add(5 * time.Minute)) {
+		t.Fatalf("LeaseExpiresAt polluted: %v", fresh.LeaseExpiresAt)
+	}
+}
+
 func TestMarkRenewWithoutExecution(t *testing.T) {
 	manager, err := Open(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {

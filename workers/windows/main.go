@@ -1,7 +1,7 @@
 // Package main 是 Windows Agent Worker 的入口。
 //
-// A2-10-2 只实现配置、配对、凭据、Hub 客户端、心跳、Execution 客户端方法与
-// 本地状态；不自动领取任务，也不启动 OpenCode。
+// 只实现配置、配对、凭据、Hub 客户端、心跳、Execution 客户端方法与
+// 本地状态，并由 P3 的 run 命令自动领取任务、驱动 OpenCode 执行与回传（见 run_loop.go）。
 package main
 
 import (
@@ -23,6 +23,8 @@ import (
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/credentials"
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/execstate"
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/instance"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/results"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/runtime/opencode"
 	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/verify"
 )
 
@@ -39,6 +41,7 @@ const (
   check-hub      检查 Hub 连通性与 Worker Token
   pair           使用 Pairing Code 配对（环境变量 WORKER_PAIRING_CODE 或 stdin）
   heartbeat      启动心跳循环（Ctrl+C 退出）
+  run            自动执行主循环：Claim→执行→回传（Ctrl+C 优雅关停）
   status         显示本地执行状态
 `
 )
@@ -81,6 +84,8 @@ func run(arguments []string) error {
 		return commandPair(*configPath)
 	case "heartbeat":
 		return commandHeartbeat(*configPath)
+	case "run":
+		return commandRun(*configPath)
 	case "status":
 		return commandStatus(*configPath)
 	default:
@@ -297,8 +302,109 @@ func commandStatus(path string) error {
 	if snapshot.LastRenewAt != nil {
 		fmt.Printf("last_renew_at: %s\n", snapshot.LastRenewAt.UTC().Format(time.RFC3339))
 	}
+	if snapshot.LeaseExpiresAt != nil {
+		fmt.Printf("lease_expires_at: %s\n", snapshot.LeaseExpiresAt.UTC().Format(time.RFC3339))
+	}
+	if snapshot.Active() {
+		fmt.Println("recovery: run does not reuse claim tokens; confirm hub execution ended/reclaimed and no opencode process tree remains, then remove the local state file manually")
+	}
 	return nil
 }
+
+// commandRun 是 P3 W1 自动执行入口：装配客户端/Runner/Collector/Uploader/执行状态后进入轮询主循环。
+// 进程重启恢复（P3-12，不自动恢复）：状态文件残留 Active 且 Claim Token 不落盘时，该轮无法续跑，
+// 拒绝启动新 Claim。人工恢复步骤：1) 在 Hub 控制台确认该 execution 已结束或已由 Sweep 回收；
+// 2) 确认旧 OpenCode 进程树已不存在；3) 备份后手动删除本地状态文件。仅租约时间过期不自动清空，
+// 不自动重试旧 execution。
+func commandRun(path string) error {
+	config, err := loadConfigForRun(path)
+	if err != nil {
+		return err
+	}
+	credential, err := loadCredential(config)
+	if err != nil {
+		return err
+	}
+	lock, err := instance.Acquire(config.WorkerName)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
+	state, err := execstate.Open(config.StatePath())
+	if err != nil {
+		return err
+	}
+	if snapshot := state.Snapshot(); snapshot.Active() {
+		return fmt.Errorf("active execution %s recorded from previous process; claim token is not persisted and cannot be resumed, refusing to start new claims until state is inspected (phase=%s will be reclaimed by hub lease sweep)", snapshot.ExecutionID, snapshot.Phase)
+	}
+
+	hubClient, err := newHubClient(config, credential.Token)
+	if err != nil {
+		return err
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	// 凭据中的 WorkerID 是启动身份；为空时用心跳确认一次（不把空 ID 写进 ExecutionMeta）。
+	workerID := credential.WorkerID
+	if workerID == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(config.HTTPTimeoutSeconds)*time.Second)
+		heartbeatResult, heartbeatErr := hubClient.Heartbeat(ctx, version, runtimeName, version)
+		cancel()
+		if heartbeatErr != nil {
+			return fmt.Errorf("confirm worker identity via heartbeat: %w", heartbeatErr)
+		}
+		workerID = heartbeatResult.WorkerID
+	}
+
+	runtimeWorker, err := buildRuntime(config, workerID, hubClient, state, logger)
+	if err != nil {
+		return err
+	}
+	defer runtimeWorker.store.Close()
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		return fmt.Errorf("start result uploader: %w", err)
+	}
+	defer runtimeWorker.uploader.Close()
+
+	// Worker 心跳与 Execution 续租分离：心跳只上报在线状态，续租由 renewLoop 单独负责。
+	heartbeatRunner := client.NewHeartbeatRunner(hubClient, client.HeartbeatOptions{
+		Interval:       time.Duration(config.HeartbeatIntervalSeconds) * time.Second,
+		Version:        version,
+		Runtime:        runtimeName,
+		RuntimeVersion: version,
+		Logger:         logger,
+		OnSuccess: func(at time.Time) {
+			_ = state.MarkHeartbeat(at)
+		},
+	})
+	if err := heartbeatRunner.Start(ctx); err != nil {
+		return fmt.Errorf("start worker heartbeat: %w", err)
+	}
+	defer func() {
+		heartbeatRunner.Stop()
+		_ = heartbeatRunner.Wait()
+	}()
+
+	fmt.Println("worker run loop started; press Ctrl+C to stop")
+	runErr := runtimeWorker.runLoop(ctx)
+	heartbeatRunner.Stop()
+	if waitErr := heartbeatRunner.Wait(); waitErr != nil && runErr == nil {
+		runErr = waitErr
+	}
+	if runErr != nil {
+		return runErr
+	}
+	fmt.Println("worker run loop stopped")
+	return nil
+}
+
+var _ = results.KindLog
+var _ = opencode.OutcomeCompleted
 
 // loadConfigForRun 在加载配置后创建 data_dir 并做真实物理路径隔离检查。
 func loadConfigForRun(path string) (Config, error) {

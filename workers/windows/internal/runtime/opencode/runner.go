@@ -37,6 +37,8 @@ var (
 	ErrOpenCodeUnavailable = errors.New("opencode executable is unavailable")
 	// ErrVersionMismatch 表示实际 OpenCode 版本与期望不符。
 	ErrVersionMismatch = errors.New("opencode version does not match expected version")
+	// ErrQuarantined 表示上一轮进程退出未确认，Runner 拒绝启动新执行。
+	ErrQuarantined = errors.New("runner quarantined: previous process exit not confirmed")
 )
 
 // Config 是 Runner 配置。
@@ -60,10 +62,11 @@ type Runner struct {
 	config       Config
 	openCodePath string
 
-	mu       sync.Mutex
-	activeID string
-	runs     map[string]*runState
-	version  string
+	mu          sync.Mutex
+	activeID    string
+	quarantined bool
+	runs        map[string]*runState
+	version     string
 
 	versionMu sync.Mutex
 }
@@ -184,6 +187,11 @@ func (runner *Runner) Run(ctx context.Context, request Request) (<-chan Event, e
 	}
 
 	runner.mu.Lock()
+	if runner.quarantined {
+		runner.mu.Unlock()
+		cancelRun()
+		return nil, ErrQuarantined
+	}
 	if runner.activeID != "" {
 		runner.mu.Unlock()
 		cancelRun()
@@ -408,12 +416,27 @@ func (runner *Runner) coordinate(run *runState, version string) {
 		if run.requestCancel(reason) {
 			_ = run.process.Cancel()
 		}
+		exited := false
 		select {
 		case <-waitDone:
+			exited = true
 		case <-time.After(runner.config.ExitWait):
 			_ = run.process.Close()
 			waitErr = proc.ErrWaitTimeout
+			// Close 触发 KILL_ON_JOB_CLOSE 后仍须确认主进程 Wait 完成；
+			// 超时未确认 -> quarantined，绝不提前释放 activeID。
+			select {
+			case <-waitDone:
+				exited = true
+			case <-time.After(runner.config.ExitWait):
+				run.mu.Lock()
+				run.cancelReason = "quarantined"
+				run.mu.Unlock()
+				runner.quarantineRun(run, waitErr, version)
+				return
+			}
 		}
+		_ = exited
 	}
 
 	// 先让读取协程自然排空；若子进程继承管道导致不结束，关闭读端。
@@ -462,6 +485,33 @@ func (runner *Runner) coordinate(run *runState, version string) {
 	if runner.activeID == run.executionID {
 		runner.activeID = ""
 	}
+	runner.mu.Unlock()
+}
+
+// quarantineRun 在进程退出无法确认时终结该轮为 quarantined 并锁定 Runner，
+// 保留 activeID 直至人工/重启处理，绝不启动第二个 execution。
+func (runner *Runner) quarantineRun(run *runState, waitErr error, version string) {
+	_ = run.process.Close()
+	go func() {
+		<-run.process.WaitDone()
+	}()
+	run.mu.Lock()
+	if run.state == StateRunning || run.state == StateStarting {
+		_ = run.setStateLocked(StateCancelling)
+	}
+	final := Result{
+		ExecutionID: run.executionID, TaskID: run.taskID,
+		OpenCodeVersion: version, StartedAt: run.result.StartedAt, EndedAt: time.Now().UTC(),
+		State: StateQuarantined, Outcome: OutcomeProcessError,
+		ErrorCode: "quarantined", ErrorMessage: security.Redact(waitErrText(waitErr)),
+	}
+	run.result = final
+	_ = run.setStateLocked(StateQuarantined)
+	close(run.done)
+	run.mu.Unlock()
+	runner.mu.Lock()
+	runner.quarantined = true
+	// 保留 activeID：旧进程可能仍在，禁止新执行与之并存。
 	runner.mu.Unlock()
 }
 

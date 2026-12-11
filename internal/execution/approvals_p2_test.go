@@ -840,3 +840,296 @@ func TestP2ApprovedRejectAnomalyStillFailClosed(t *testing.T) {
 		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
 	}
 }
+
+// P3-U2-Fail: WorkerFailExecution（经共享结束路径）遇到 approved 未确认时，
+// 必须覆盖为 failed(approval_delivery_unknown)，不得保留 Worker 自报的普通错误码，
+// 不得把 approved 改成 denied 或把 unknown 伪造成 success/普通 failure。
+func TestP3FailPathApprovedUnconfirmedFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-u2-fail")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// Worker 自报普通失败（模拟工具失败/上传失败走 Fail 路径）。
+	if err := env.service.WorkerFailExecution(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "tool_failed", "worker reported tool failure"); err != nil {
+		t.Fatalf("worker fail: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown (must override worker-reported %q)", code, "tool_failed")
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown (evidence preserved, never denied/success)", st, reply)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+	var outcome, endReason string
+	if err := env.db.QueryRow(`SELECT outcome, end_reason FROM task_executions WHERE id = ?`, claim.ExecutionID).Scan(&outcome, &endReason); err != nil {
+		t.Fatalf("read execution outcome: %v", err)
+	}
+	if outcome != "failed" || endReason != "approval_delivery_unknown" {
+		t.Fatalf("execution outcome/reason = %s/%s, want failed/approval_delivery_unknown", outcome, endReason)
+	}
+	var resultSummary sql.NullString
+	if err := env.db.QueryRow(`SELECT result_summary FROM tasks WHERE id = ?`, taskID).Scan(&resultSummary); err != nil {
+		t.Fatalf("read result_summary: %v", err)
+	}
+	if resultSummary.Valid && resultSummary.String != "" {
+		t.Fatalf("result_summary = %q, want cleared on fail-closed (no success summary)", resultSummary.String)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read task pointer: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
+	}
+}
+
+// P3-U2-FailCancel: cancel_requested=1 时 Fail 路径落 cancelled（取消优先），
+// 同时保留 approved + unknown 证据，不落 approval_delivery_unknown。
+func TestP3FailPathApprovedCancelPriority(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-u2-fail-cancel")
+
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: deploy"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := env.db.Exec(`UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, taskID); err != nil {
+		t.Fatalf("set cancel: %v", err)
+	}
+	if err := env.service.WorkerFailExecution(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "tool_failed", "worker reported tool failure"); err != nil {
+		t.Fatalf("worker fail on cancel: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusCancelled {
+		t.Fatalf("task = %s, want cancelled (cancel priority over fail-closed)", got)
+	}
+	if st, reply := env.approvalStatus(t, approval.ID), env.approvalReplyStatus(t, approval.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval = %s/%q, want approved/unknown (kept under cancel priority)", st, reply)
+	}
+	if code := env.taskErrorCode(t, taskID); code == "approval_delivery_unknown" {
+		t.Fatal("cancel priority must not be rewritten to approval_delivery_unknown")
+	}
+}
+
+// P3-U1-RenewAfterExpiry: 租约过期后 Renew 必须被拒（ErrLeaseExpired），
+// 不得靠续租复活过期租约；且不得延长已过期租约的到期时间。
+func TestP3U1RenewAfterExpiryRejected(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, _ := env.claimedExecution(t, "p3-u1-renew-expired")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, -60)
+	before := readLeaseExpiry(t, env, claim.ExecutionID)
+	if _, err := env.service.WorkerRenewLease(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("renew after expiry = %v, want ErrLeaseExpired (no resurrection)", err)
+	}
+	after := readLeaseExpiry(t, env, claim.ExecutionID)
+	if !after.Equal(before) {
+		t.Fatalf("lease expiry changed after rejected renew: before=%v after=%v", before, after)
+	}
+}
+
+// P3-U1-RenewExtends: 有效租约内 Renew 成功后返回的新到期时间必须晚于原到期时间，
+// 且确实写入 DB（Worker 只能按 Hub 返回值重算截止，不得自创延长）。
+func TestP3U1RenewExtendsLease(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, _ := env.claimedExecution(t, "p3-u1-renew-ok")
+	setLeaseExpirySeconds(t, env, claim.ExecutionID, 60)
+	before := readLeaseExpiry(t, env, claim.ExecutionID)
+	newExpiry, err := env.service.WorkerRenewLease(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken)
+	if err != nil {
+		t.Fatalf("renew valid lease: %v", err)
+	}
+	if !newExpiry.After(before) {
+		t.Fatalf("renewed expiry %v not after original %v", newExpiry, before)
+	}
+	persisted := readLeaseExpiry(t, env, claim.ExecutionID)
+	// DB 以毫秒精度落盘，返回值含更高精度；只允许毫秒取整误差，不得出现秒级偏差（自创延长会差远不止毫秒）。
+	if gap := newExpiry.Sub(persisted); gap < 0 || gap > 2*time.Millisecond {
+		t.Fatalf("persisted lease %v vs returned %v gap=%s (worker must only use hub-returned value)", persisted, newExpiry, gap)
+	}
+	if !persisted.After(before) {
+		t.Fatalf("persisted lease %v not after original %v", persisted, before)
+	}
+}
+
+// P3-06: 审批拒绝不得绕过 U2——同轮另有 approved 时，拒绝路径任务落
+// failed(approval_delivery_unknown)，approved 保留且标 unknown，不得伪装 rejected。
+func TestP3RejectWithOtherApprovedFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-06-reject-approved")
+	approvalA := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: first"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approvalA.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve A: %v", err)
+	}
+	approvalB := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: second"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approvalB.ID, "rejected", "user:local", "no"); err != nil {
+		t.Fatalf("reject B: %v", err)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusFailed {
+		t.Fatalf("task = %s, want failed", got)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown (rejection must not bypass U2)", code)
+	}
+	if st, reply := env.approvalStatus(t, approvalA.ID), env.approvalReplyStatus(t, approvalA.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval A = %s/%q, want approved/unknown", st, reply)
+	}
+	if got := env.executionStatus(t, claim.ExecutionID); got != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", got)
+	}
+}
+
+// P3-06b: approved + 后续审批过期（B expired）后 Complete 仍 Fail-Closed。
+func TestP3ApprovedPlusExpiredThenCompleteFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-06-approved-expired")
+	approvalA := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: first"})
+	if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approvalA.ID, "approved", "user:local", ""); err != nil {
+		t.Fatalf("approve A: %v", err)
+	}
+	approvalB := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: second"})
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec("UPDATE task_approvals SET expires_at = ? WHERE id = ?", past, approvalB.ID); err != nil {
+		t.Fatalf("expire B: %v", err)
+	}
+	env.service.RunSweepOnceForTest(ctx)
+	if st := env.approvalStatus(t, approvalB.ID); st != "expired" {
+		t.Fatalf("approval B = %s, want expired", st)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("task after B expiry = %s, want running (no pending left)", got)
+	}
+	if err := env.service.WorkerCompleteExecution(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown", code)
+	}
+	if st, reply := env.approvalStatus(t, approvalA.ID), env.approvalReplyStatus(t, approvalA.ID); st != "approved" || reply != "unknown" {
+		t.Fatalf("approval A = %s/%q, want approved/unknown", st, reply)
+	}
+}
+
+// P3-06c: 多条 approved 后 Reclaim / Complete 同样 Fail-Closed（approved 计数不收窄）。
+func TestP3MultipleApprovedCompleteFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-06-multi-approved")
+	for index := 0; index < 2; index++ {
+		approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+			execution.CreateApprovalInput{Action: "shell: multi"})
+		if _, err := env.service.DecideApproval(ctx, env.projectID, taskID, claim.ExecutionID, approval.ID, "approved", "user:local", ""); err != nil {
+			t.Fatalf("approve %d: %v", index, err)
+		}
+	}
+	if err := env.service.WorkerCompleteExecution(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("error_code = %q, want approval_delivery_unknown", code)
+	}
+}
+
+// P3-07: WorkerCreateApproval 与取消竞争——取消先提交则不得创建；
+// token 错误不得创建；execution 失效不得创建。
+func TestP3WorkerCreateApprovalCancelAndTokenRaces(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-07-cancel-first")
+	if _, err := env.db.Exec("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", taskID); err != nil {
+		t.Fatalf("set cancel: %v", err)
+	}
+	if _, _, _, err := env.service.WorkerCreateApproval(ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.CreateApprovalInput{Action: "shell: should not create"}); err == nil {
+		t.Fatal("create after cancel committed must fail")
+	}
+	if count := env.approvalCount(t, claim.ExecutionID); count != 0 {
+		t.Fatalf("approvals = %d, want 0 after cancel-first", count)
+	}
+
+	env2 := newTestEnv(t)
+	claim2, _ := env2.claimedExecution(t, "p3-07-token")
+	if _, _, _, err := env2.service.WorkerCreateApproval(ctx, "agent-1", claim2.ExecutionID, "wrong-token",
+		execution.CreateApprovalInput{Action: "shell: x"}); err == nil {
+		t.Fatal("wrong claim token must fail")
+	}
+	if _, _, _, err := env2.service.WorkerCreateApproval(ctx, "agent-2", claim2.ExecutionID, claim2.ClaimToken,
+		execution.CreateApprovalInput{Action: "shell: x"}); err == nil {
+		t.Fatal("wrong worker must fail")
+	}
+	if count := env2.approvalCount(t, claim2.ExecutionID); count != 0 {
+		t.Fatalf("approvals = %d, want 0 on token failures", count)
+	}
+	// execution 失效：正常结束后不得创建。
+	if err := env2.service.WorkerCompleteExecution(ctx, "agent-1", claim2.ExecutionID, claim2.ClaimToken, "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if _, _, _, err := env2.service.WorkerCreateApproval(ctx, "agent-1", claim2.ExecutionID, claim2.ClaimToken,
+		execution.CreateApprovalInput{Action: "shell: late"}); err == nil {
+		t.Fatal("create on ended execution must fail")
+	}
+}
+
+// P3-08: Sweep 使最后一条 pending 过期后任务恢复 running；重复执行幂等；
+// 已取消任务不得被恢复为 running。
+func TestP3SweepExpiryRestoresRunningAndSkipsCancelled(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	claim, taskID := env.claimedExecution(t, "p3-08-sweep-restore")
+	approval := env.mustCreateApproval(t, taskID, claim.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: expire-me"})
+	if got := env.taskStatus(t, taskID); got != task.StatusWaitingApproval {
+		t.Fatalf("before expiry task = %s, want waiting_approval", got)
+	}
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec("UPDATE task_approvals SET expires_at = ? WHERE id = ?", past, approval.ID); err != nil {
+		t.Fatalf("expire approval: %v", err)
+	}
+	env.service.RunSweepOnceForTest(ctx)
+	if st := env.approvalStatus(t, approval.ID); st != "expired" {
+		t.Fatalf("approval = %s, want expired", st)
+	}
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("after last expiry task = %s, want running", got)
+	}
+	env.service.RunSweepOnceForTest(ctx)
+	if got := env.taskStatus(t, taskID); got != task.StatusRunning {
+		t.Fatalf("after repeat sweep task = %s, want running (idempotent)", got)
+	}
+	if count := env.auditCount(t, "approval.expired", approval.ID); count != 1 {
+		t.Fatalf("expired audits = %d, want 1", count)
+	}
+
+	env2 := newTestEnv(t)
+	claim2, taskID2 := env2.claimedExecution(t, "p3-08-cancelled-skip")
+	approval2 := env2.mustCreateApproval(t, taskID2, claim2.ExecutionID,
+		execution.CreateApprovalInput{Action: "shell: expire-cancelled"})
+	if _, err := env2.db.Exec("UPDATE task_approvals SET expires_at = ? WHERE id = ?", past, approval2.ID); err != nil {
+		t.Fatalf("expire approval2: %v", err)
+	}
+	if _, err := env2.db.Exec("UPDATE tasks SET cancel_requested = 1, status = 'cancelled' WHERE id = ?", taskID2); err != nil {
+		t.Fatalf("cancel task2: %v", err)
+	}
+	env2.service.RunSweepOnceForTest(ctx)
+	if got := env2.taskStatus(t, taskID2); got == task.StatusRunning {
+		t.Fatal("cancelled task must never be restored to running by sweep")
+	}
+}

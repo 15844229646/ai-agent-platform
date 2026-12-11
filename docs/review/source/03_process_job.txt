@@ -1,0 +1,1916 @@
+MODULE: 03_process_job.txt
+========================================================================
+文件路径：workers/windows/internal/proc/proc_windows.go
+========================================================================
+//go:build windows
+
+package proc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	cancelWaitTimeout = 10 * time.Second
+)
+
+// 娴嬭瘯鍙浛鎹㈢殑娉ㄥ叆鐐癸紝鐢ㄤ簬妯℃嫙 Assign / Resume 澶辫触銆?var (
+	assignProcessToJob = windows.AssignProcessToJobObject
+	resumeThreadHandle = windows.ResumeThread
+)
+
+var processIsInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+// Process 鏄姞鍏?Job Object 鐨勫彈绠¤繘绋嬨€?type Process struct {
+	cmd *exec.Cmd
+	job windows.Handle
+	pid int
+
+	mu        sync.Mutex
+	state     State
+	cancelled bool
+	closed    bool
+	jobHandle windows.Handle
+
+	waitOnce    sync.Once
+	waitStarted bool
+	waitDone    chan struct{}
+	result      Result
+	waitErr     error
+
+	closeOnce sync.Once
+}
+
+// Start 鍒涘缓 Job Object锛屼互鎸傝捣鐘舵€佸惎鍔ㄨ繘绋嬶紝鍔犲叆 Job 骞堕獙璇佹垚鍔熷悗鎵嶆仮澶嶆墽琛屻€?func Start(command Command) (*Process, error) {
+	if command.Path == "" {
+		return nil, fmt.Errorf("%w: executable path is empty", ErrStartFailed)
+	}
+	job, err := createKillOnCloseJob()
+	if err != nil {
+		return nil, fmt.Errorf("%w: create job object: %v", ErrStartFailed, err)
+	}
+
+	cmd := exec.Command(command.Path, command.Args...)
+	cmd.Dir = command.Dir
+	if command.Env != nil {
+		cmd.Env = command.Env
+	}
+	cmd.Stdin = command.Stdin
+	cmd.Stdout = command.Stdout
+	cmd.Stderr = command.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
+
+	process := &Process{
+		cmd:       cmd,
+		job:       job,
+		jobHandle: job,
+		state:     StateCreated,
+		waitDone:  make(chan struct{}),
+	}
+	if err := cmd.Start(); err != nil {
+		windows.CloseHandle(job)
+		return nil, fmt.Errorf("%w: start process: %v", ErrStartFailed, err)
+	}
+	process.pid = cmd.Process.Pid
+
+	processHandle, err := windows.OpenProcess(
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_INFORMATION,
+		false, uint32(process.pid))
+	if err != nil {
+		return process.abortStart(fmt.Errorf("open process: %w", err))
+	}
+	if err := assignProcessToJob(job, processHandle); err != nil {
+		windows.CloseHandle(processHandle)
+		return process.abortStart(fmt.Errorf("assign process to job: %w", err))
+	}
+	assigned, err := processInJob(processHandle, job)
+	windows.CloseHandle(processHandle)
+	if err != nil {
+		return process.abortStart(fmt.Errorf("verify job assignment: %w", err))
+	}
+	if !assigned {
+		return process.abortStart(errors.New("process is not in job object"))
+	}
+
+	threadHandle, err := openPrimaryThread(uint32(process.pid))
+	if err != nil {
+		return process.abortStart(fmt.Errorf("open primary thread: %w", err))
+	}
+	if _, err := resumeThreadHandle(threadHandle); err != nil {
+		windows.CloseHandle(threadHandle)
+		return process.abortStart(fmt.Errorf("resume primary thread: %w", err))
+	}
+	windows.CloseHandle(threadHandle)
+
+	process.mu.Lock()
+	process.state = StateRunning
+	process.mu.Unlock()
+	return process, nil
+}
+
+// Wait 绛夊緟杩涚▼閫€鍑猴紱ctx 鍙栨秷鏃剁粓姝㈡暣涓?Job 骞剁瓑寰呴€€鍑恒€?func (process *Process) Wait(ctx context.Context) (Result, error) {
+	process.mu.Lock()
+	if process.closed {
+		process.mu.Unlock()
+		return Result{}, ErrClosed
+	}
+	process.mu.Unlock()
+
+	process.startWait()
+	select {
+	case <-process.waitDone:
+	case <-ctx.Done():
+		_ = process.Cancel()
+		timer := time.NewTimer(cancelWaitTimeout)
+		defer timer.Stop()
+		select {
+		case <-process.waitDone:
+		case <-timer.C:
+			return Result{}, ErrWaitTimeout
+		}
+	}
+
+	process.mu.Lock()
+	defer process.mu.Unlock()
+	if process.waitErr != nil {
+		return Result{}, process.waitErr
+	}
+	return process.result, nil
+}
+
+// Cancel 缁堟鏁翠釜 Job锛涘彲閲嶅璋冪敤銆?func (process *Process) Cancel() error {
+	process.mu.Lock()
+	if process.closed {
+		process.mu.Unlock()
+		return ErrClosed
+	}
+	if process.state == StateRunning {
+		process.state = StateCancelling
+		process.cancelled = true
+	}
+	job := process.job
+	process.mu.Unlock()
+	if job == 0 {
+		return nil
+	}
+	return windows.TerminateJobObject(job, 1)
+}
+
+// Kill 鏄?Cancel 鐨勫埆鍚嶃€?func (process *Process) Kill() error { return process.Cancel() }
+
+// Close 鍏抽棴 Job 涓庤繘绋嬪彞鏌勶紱Job 鐨?KILL_ON_JOB_CLOSE 浼氱粓姝㈡畫鐣欏瓙杩涚▼銆?// Close 涔嬪悗涓嶅簲鍐嶈皟鐢?Wait銆?func (process *Process) Close() error {
+	process.closeOnce.Do(func() {
+		process.mu.Lock()
+		job := process.job
+		process.job = 0
+		process.closed = true
+		waitStarted := process.waitStarted
+		process.mu.Unlock()
+
+		if job != 0 {
+			windows.CloseHandle(job)
+		}
+		if !waitStarted && process.cmd.Process != nil {
+			process.cmd.Process.Release()
+		}
+	})
+	return nil
+}
+
+// PID 杩斿洖涓昏繘绋?ID銆?func (process *Process) PID() int { return process.pid }
+
+// ExitCode 杩斿洖宸查€€鍑鸿繘绋嬬殑閫€鍑虹爜锛涙湭閫€鍑鸿繑鍥?-1銆?func (process *Process) ExitCode() int {
+	process.mu.Lock()
+	defer process.mu.Unlock()
+	if process.state != StateExited && process.state != StateFailed {
+		return -1
+	}
+	return process.result.ExitCode
+}
+
+// State 杩斿洖褰撳墠鐢熷懡鍛ㄦ湡鐘舵€併€?func (process *Process) State() State {
+	process.mu.Lock()
+	defer process.mu.Unlock()
+	return process.state
+}
+
+// ContainsProcess 鍒ゆ柇鎸囧畾 PID 鏄惁浠嶅湪褰撳墠 Job 涓紙鐢ㄤ簬璇婃柇涓庢祴璇曪級銆?func (process *Process) ContainsProcess(pid uint32) (bool, error) {
+	process.mu.Lock()
+	job := process.job
+	closed := process.closed
+	process.mu.Unlock()
+	if closed || job == 0 {
+		return false, nil
+	}
+	handle, err := windows.OpenProcess(
+		windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return false, nil
+	}
+	defer windows.CloseHandle(handle)
+	return processInJob(handle, job)
+}
+
+func (process *Process) startWait() {
+	process.waitOnce.Do(func() {
+		process.mu.Lock()
+		process.waitStarted = true
+		process.mu.Unlock()
+		go func() {
+			err := process.cmd.Wait()
+			process.mu.Lock()
+			if err == nil {
+				process.result.ExitCode = 0
+				process.state = StateExited
+			} else {
+				var exitError *exec.ExitError
+				if errors.As(err, &exitError) {
+					process.result.ExitCode = exitError.ExitCode()
+					process.state = StateExited
+				} else {
+					process.state = StateFailed
+					process.waitErr = err
+				}
+			}
+			process.result.Cancelled = process.cancelled
+			process.mu.Unlock()
+			close(process.waitDone)
+		}()
+	})
+}
+
+func (process *Process) abortStart(cause error) (*Process, error) {
+	if process.job != 0 {
+		windows.TerminateJobObject(process.job, 1)
+	}
+	if process.cmd.Process != nil {
+		process.cmd.Process.Kill()
+		process.cmd.Wait()
+	}
+	if process.job != 0 {
+		windows.CloseHandle(process.job)
+		process.job = 0
+	}
+	return nil, fmt.Errorf("%w: %v", ErrStartFailed, cause)
+}
+
+func createKillOnCloseJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	information := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	information.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&information)),
+		uint32(unsafe.Sizeof(information)),
+	); err != nil {
+		windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
+}
+
+func openPrimaryThread(pid uint32) (windows.Handle, error) {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(snapshot)
+
+	entry := windows.ThreadEntry32{Size: uint32(unsafe.Sizeof(windows.ThreadEntry32{}))}
+	if err := windows.Thread32First(snapshot, &entry); err != nil {
+		return 0, err
+	}
+	for {
+		if entry.OwnerProcessID == pid {
+			return windows.OpenThread(
+				windows.THREAD_SUSPEND_RESUME|windows.THREAD_QUERY_INFORMATION, false, entry.ThreadID)
+		}
+		if err := windows.Thread32Next(snapshot, &entry); err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+				break
+			}
+			return 0, err
+		}
+	}
+	return 0, fmt.Errorf("no thread found for process %d", pid)
+}
+
+func processInJob(process, job windows.Handle) (bool, error) {
+	var inJob int32
+	result, _, callErr := processIsInJob.Call(
+		uintptr(process), uintptr(job), uintptr(unsafe.Pointer(&inJob)))
+	if result == 0 {
+		if callErr != nil {
+			return false, callErr
+		}
+		return false, errors.New("IsProcessInJob returned false without error")
+	}
+	return inJob != 0, nil
+}
+
+========================================================================
+文件路径：workers/windows/internal/proc/proc.go
+========================================================================
+// Package proc 鎻愪緵鍙楃鐞嗙殑瀛愯繘绋嬬敓鍛藉懆鏈熴€?//
+// Windows 浣跨敤 Job Object 淇濊瘉鐖惰繘绋嬨€佸瓙杩涚▼涓庡瓩杩涚▼涓€璧风粓姝紱闈?Windows
+// 鍙彁渚涘熀纭€杩涚▼鑳藉姏锛屼笉瀹ｇО绛変环鐨勮繘绋嬫爲淇濊瘉銆?package proc
+
+import (
+	"context"
+	"errors"
+	"io"
+)
+
+// Command 鏄惎鍔ㄥ彈绠¤繘绋嬬殑鍙傛暟銆?type Command struct {
+	Path   string
+	Args   []string
+	Dir    string
+	Env    []string
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+// State 鏄繘绋嬬敓鍛藉懆鏈熺姸鎬併€?type State string
+
+const (
+	StateCreated    State = "created"
+	StateRunning    State = "running"
+	StateCancelling State = "cancelling"
+	StateExited     State = "exited"
+	StateFailed     State = "failed"
+)
+
+// Result 鏄?Wait 鐨勭粨鏋滐紱ExitCode 涓庡彇娑堢姸鎬佸垎鍒繚鐣欍€?type Result struct {
+	ExitCode  int
+	Cancelled bool
+}
+
+var (
+	// ErrStartFailed 琛ㄧず杩涚▼鏃犳硶鍚姩鎴栨棤娉曞姞鍏?Job Object銆?	ErrStartFailed = errors.New("process failed to start safely")
+	// ErrWaitTimeout 琛ㄧず鍙栨秷鍚庣瓑寰呰繘绋嬮€€鍑鸿秴鏃躲€?	ErrWaitTimeout = errors.New("waiting for process exit timed out")
+	// ErrClosed 琛ㄧず杩涚▼绠＄悊鍣ㄥ凡鍏抽棴銆?	ErrClosed = errors.New("process is closed")
+)
+
+// Wait 绛夊緟杩涚▼閫€鍑猴紱ctx 鍙栨秷鏃朵細缁堟鍙楃杩涚▼骞剁瓑寰呭叾閫€鍑恒€?type waiter interface {
+	Wait(ctx context.Context) (Result, error)
+	Cancel() error
+	Kill() error
+	Close() error
+	PID() int
+	ExitCode() int
+	State() State
+}
+
+========================================================================
+文件路径：workers/windows/internal/runtime/opencode/runner.go
+========================================================================
+package opencode
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/acmpjob/ai-agent-platform/internal/security"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/proc"
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/verify"
+)
+
+const (
+	defaultRunTimeout   = 30 * time.Minute
+	defaultExitWait     = 15 * time.Second
+	defaultEventBuffer  = 256
+	defaultVersionProbe = 10 * time.Second
+)
+
+var (
+	// ErrExecutionActive 琛ㄧず Worker 宸叉湁娲诲姩 Execution銆?	ErrExecutionActive = errors.New("worker already has an active runtime execution")
+	// ErrRunNotFound 琛ㄧず execution 娌℃湁瀵瑰簲鐨?Runner 璁板綍銆?	ErrRunNotFound = errors.New("runtime execution not found")
+	// ErrInvalidRequest 琛ㄧず Run 璇锋眰瀛楁涓嶅悎娉曘€?	ErrInvalidRequest = errors.New("invalid runtime request")
+	// ErrOpenCodeUnavailable 琛ㄧず OpenCode 鍙墽琛屾枃浠舵棤娉曚娇鐢ㄣ€?	ErrOpenCodeUnavailable = errors.New("opencode executable is unavailable")
+	// ErrVersionMismatch 琛ㄧず瀹為檯 OpenCode 鐗堟湰涓庢湡鏈涗笉绗︺€?	ErrVersionMismatch = errors.New("opencode version does not match expected version")
+)
+
+// Config 鏄?Runner 閰嶇疆銆?type Config struct {
+	OpenCodePath    string
+	GitValidator    *verify.GitValidator
+	AllowedRoots    []string
+	DefaultModel    string
+	Timeout         time.Duration
+	MaxLineBytes    int
+	MaxOutputBytes  int
+	MaxPayloadBytes int
+	EventBuffer     int
+	ExitWait        time.Duration
+	ExpectedVersion string
+	Env             []string
+}
+
+// Runner 绠＄悊鍗?Worker 鐨?OpenCode 鎵ц銆?type Runner struct {
+	config       Config
+	openCodePath string
+
+	mu       sync.Mutex
+	activeID string
+	runs     map[string]*runState
+	version  string
+
+	versionMu sync.Mutex
+}
+
+type runState struct {
+	executionID string
+	taskID      string
+	ctx         context.Context
+	cancel      context.CancelFunc
+
+	process *proc.Process
+	events  chan Event
+	emitter *emitter
+	done    chan struct{}
+
+	stdoutReader *os.File
+	stderrReader *os.File
+	readers      sync.WaitGroup
+	stats        ParserStats
+	outputLimit  bool
+
+	mu           sync.Mutex
+	state        State
+	cancelReason string
+	result       Result
+}
+
+// NewRunner 鍒涘缓 Runner锛汷penCode 璺緞涓?Git 楠岃瘉鍣ㄥ繀椤绘湁鏁堛€?func NewRunner(config Config) (*Runner, error) {
+	if config.GitValidator == nil {
+		return nil, errors.New("git validator is required")
+	}
+	if len(config.AllowedRoots) == 0 {
+		return nil, errors.New("allowed roots must not be empty")
+	}
+	resolvedPath, err := resolveOpenCodePath(config.OpenCodePath)
+	if err != nil {
+		return nil, err
+	}
+	if config.Timeout <= 0 {
+		config.Timeout = defaultRunTimeout
+	}
+	if config.MaxLineBytes <= 0 {
+		config.MaxLineBytes = defaultMaxLineBytes
+	}
+	if config.MaxOutputBytes <= 0 {
+		config.MaxOutputBytes = defaultMaxOutputBytes
+	}
+	if config.MaxPayloadBytes <= 0 {
+		config.MaxPayloadBytes = defaultMaxPayloadBytes
+	}
+	if config.EventBuffer <= 0 {
+		config.EventBuffer = defaultEventBuffer
+	}
+	if config.ExitWait <= 0 {
+		config.ExitWait = defaultExitWait
+	}
+	return &Runner{
+		config:       config,
+		openCodePath: resolvedPath,
+		runs:         make(map[string]*runState),
+	}, nil
+}
+
+// Version 杩斿洖宸叉帰娴嬪埌鐨?OpenCode 鐗堟湰锛涙湭鎺㈡祴涓虹┖銆?func (runner *Runner) Version() string {
+	runner.versionMu.Lock()
+	defer runner.versionMu.Unlock()
+	return runner.version
+}
+
+// Run 鍚姩涓€娆″彈绠?OpenCode 鎵ц骞惰繑鍥炰簨浠舵祦銆?//
+// 璋冪敤鏂瑰繀椤绘寔缁鍙栦簨浠堕€氶亾锛涢€氶亾婊℃椂 Runner 浼氭柦鍔犺儗鍘嬶紝鐩村埌娑堣垂鎴?ctx 鍙栨秷銆?func (runner *Runner) Run(ctx context.Context, request Request) (<-chan Event, error) {
+	if err := validateRequest(&request, runner.config.DefaultModel); err != nil {
+		return nil, err
+	}
+	projectPath, err := verify.ValidateProjectRoot(request.ProjectRoot, runner.config.AllowedRoots)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := runner.config.GitValidator.ValidateWorkspace(ctx, projectPath.Root); err != nil {
+		return nil, err
+	}
+	if err := projectPath.Revalidate(); err != nil {
+		return nil, err
+	}
+	version, err := runner.ensureVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if runner.config.ExpectedVersion != "" && version != strings.TrimSpace(runner.config.ExpectedVersion) {
+		return nil, fmt.Errorf("%w: got %s, want %s",
+			ErrVersionMismatch, version, runner.config.ExpectedVersion)
+	}
+
+	timeout := request.Timeout
+	if timeout <= 0 {
+		timeout = runner.config.Timeout
+	}
+	runCtx, cancelRun := context.WithTimeout(ctx, timeout)
+	run := &runState{
+		executionID: request.ExecutionID,
+		taskID:      request.TaskID,
+		ctx:         runCtx,
+		cancel:      cancelRun,
+		done:        make(chan struct{}),
+		state:       StateStarting,
+	}
+	run.events = make(chan Event, runner.config.EventBuffer)
+	run.emitter = &emitter{
+		ctx:         runCtx,
+		events:      run.events,
+		executionID: request.ExecutionID,
+		taskID:      request.TaskID,
+		maxPayload:  runner.config.MaxPayloadBytes,
+	}
+
+	runner.mu.Lock()
+	if runner.activeID != "" {
+		runner.mu.Unlock()
+		cancelRun()
+		return nil, fmt.Errorf("%w: %s", ErrExecutionActive, runner.activeID)
+	}
+	runner.activeID = request.ExecutionID
+	runner.runs[request.ExecutionID] = run
+	runner.mu.Unlock()
+
+	if err := runner.startProcess(run, request, projectPath.Root, version); err != nil {
+		runner.mu.Lock()
+		runner.activeID = ""
+		delete(runner.runs, request.ExecutionID)
+		runner.mu.Unlock()
+		run.mu.Lock()
+		_ = run.setStateLocked(StateFailed)
+		run.result = Result{ExecutionID: request.ExecutionID, TaskID: request.TaskID,
+			State: StateFailed, ErrorCode: "start_failed", ErrorMessage: security.Redact(err.Error())}
+		run.mu.Unlock()
+		close(run.done)
+		cancelRun()
+		return nil, err
+	}
+	go runner.coordinate(run, version)
+	return run.events, nil
+}
+
+// Wait 绛夊緟鎸囧畾 Execution 瀹屾垚锛沜tx 鍙帶鍒剁瓑寰咃紝涓嶄細鍙栨秷鎵ц銆?func (runner *Runner) Wait(ctx context.Context, executionID string) (Result, error) {
+	runner.mu.Lock()
+	run := runner.runs[executionID]
+	runner.mu.Unlock()
+	if run == nil {
+		return Result{}, ErrRunNotFound
+	}
+	select {
+	case <-run.done:
+		run.mu.Lock()
+		defer run.mu.Unlock()
+		return run.result, nil
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
+}
+
+// Cancel 缁堟鎸囧畾 Execution锛涢噸澶嶈皟鐢ㄥ箓绛夛紝鏈煡 ID 涔熻繑鍥?nil銆?func (runner *Runner) Cancel(executionID string) error {
+	runner.mu.Lock()
+	run := runner.runs[executionID]
+	runner.mu.Unlock()
+	if run == nil {
+		return nil
+	}
+	if !run.requestCancel("cancelled") {
+		return nil
+	}
+	run.mu.Lock()
+	process := run.process
+	run.mu.Unlock()
+	if process == nil {
+		return nil
+	}
+	return process.Cancel()
+}
+
+// GetState 杩斿洖鎸囧畾 Execution 鐨勫綋鍓嶇姸鎬併€?func (runner *Runner) GetState(executionID string) State {
+	runner.mu.Lock()
+	run := runner.runs[executionID]
+	runner.mu.Unlock()
+	if run == nil {
+		return ""
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.state
+}
+
+func validateRequest(request *Request, defaultModel string) error {
+	for label, value := range map[string]string{
+		"execution_id": request.ExecutionID,
+		"task_id":      request.TaskID,
+	} {
+		parsed, err := uuid.Parse(strings.TrimSpace(value))
+		if err != nil || parsed.Version() != 7 {
+			return fmt.Errorf("%w: %s must be UUIDv7", ErrInvalidRequest, label)
+		}
+	}
+	request.ExecutionID = strings.ToLower(strings.TrimSpace(request.ExecutionID))
+	request.TaskID = strings.ToLower(strings.TrimSpace(request.TaskID))
+	request.ProjectRoot = strings.TrimSpace(request.ProjectRoot)
+	if request.ProjectRoot == "" {
+		return fmt.Errorf("%w: project_root must not be empty", ErrInvalidRequest)
+	}
+	request.Prompt = strings.TrimSpace(request.Prompt)
+	if request.Prompt == "" {
+		return fmt.Errorf("%w: prompt must not be empty", ErrInvalidRequest)
+	}
+	if strings.TrimSpace(request.Model) == "" {
+		request.Model = defaultModel
+	}
+	if strings.TrimSpace(request.Model) == "" {
+		return fmt.Errorf("%w: model must not be empty", ErrInvalidRequest)
+	}
+	return nil
+}
+
+func (runner *Runner) startProcess(
+	run *runState, request Request, projectRoot, version string,
+) error {
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("create stdout pipe: %w", err)
+	}
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		stdoutReader.Close()
+		stdoutWriter.Close()
+		return fmt.Errorf("create stderr pipe: %w", err)
+	}
+	args := []string{"run", request.Prompt, "--format", "json", "--model", request.Model}
+	if strings.TrimSpace(request.SessionID) != "" {
+		args = append(args, "--session", strings.TrimSpace(request.SessionID))
+	}
+	env := append(os.Environ(), runner.config.Env...)
+	process, err := proc.Start(proc.Command{
+		Path:   runner.openCodePath,
+		Args:   args,
+		Dir:    projectRoot,
+		Env:    env,
+		Stdin:  strings.NewReader(""),
+		Stdout: stdoutWriter,
+		Stderr: stderrWriter,
+	})
+	stdoutWriter.Close()
+	stderrWriter.Close()
+	if err != nil {
+		stdoutReader.Close()
+		stderrReader.Close()
+		return err
+	}
+	run.mu.Lock()
+	run.process = process
+	if err := run.setStateLocked(StateRunning); err != nil {
+		run.mu.Unlock()
+		_ = process.Cancel()
+		_, _ = process.Wait(context.Background())
+		process.Close()
+		return err
+	}
+	run.stdoutReader = stdoutReader
+	run.stderrReader = stderrReader
+	run.result = Result{
+		ExecutionID:     request.ExecutionID,
+		TaskID:          request.TaskID,
+		OpenCodeVersion: version,
+		StartedAt:       time.Now().UTC(),
+	}
+	run.mu.Unlock()
+
+	parser := NewParser(runner.config.MaxLineBytes, runner.config.MaxPayloadBytes, runner.config.MaxOutputBytes)
+	run.readers.Add(2)
+	go runner.consumeParse(run, parser, stdoutReader, true)
+	go runner.consumeParse(run, parser, stderrReader, false)
+	return nil
+}
+
+func (runner *Runner) consumeParse(run *runState, parser *Parser, source io.Reader, stdout bool) {
+	defer run.readers.Done()
+	if closer, ok := source.(io.Closer); ok {
+		defer closer.Close()
+	}
+	var stats ParserStats
+	var err error
+	if stdout {
+		stats, err = parser.Parse(run.ctx, source, run.emitter.emit)
+	} else {
+		stats, err = parser.ParseStderr(run.ctx, source, run.emitter.emit)
+	}
+	run.mu.Lock()
+	run.stats.merge(stats)
+	if errors.Is(err, ErrOutputLimit) {
+		run.outputLimit = true
+	}
+	run.mu.Unlock()
+	if errors.Is(err, ErrOutputLimit) {
+		if run.requestCancel("output_limit") {
+			run.mu.Lock()
+			process := run.process
+			run.mu.Unlock()
+			if process != nil {
+				_ = process.Cancel()
+			}
+		}
+	}
+}
+
+func (runner *Runner) coordinate(run *runState, version string) {
+	waitDone := make(chan struct{})
+	var processResult proc.Result
+	var waitErr error
+	go func() {
+		processResult, waitErr = run.process.Wait(context.Background())
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+		// 鑷劧閫€鍑猴紱鑻?ctx 宸插悓鏃跺彇娑堬紝鎸夊彇娑堝師鍥犱紭鍏堛€?		if run.ctx.Err() != nil {
+			reason := "cancelled"
+			if errors.Is(run.ctx.Err(), context.DeadlineExceeded) {
+				reason = "timeout"
+			}
+			_ = run.requestCancel(reason)
+		}
+	case <-run.ctx.Done():
+		reason := "cancelled"
+		if errors.Is(run.ctx.Err(), context.DeadlineExceeded) {
+			reason = "timeout"
+		}
+		if run.requestCancel(reason) {
+			_ = run.process.Cancel()
+		}
+		select {
+		case <-waitDone:
+		case <-time.After(runner.config.ExitWait):
+			_ = run.process.Close()
+			waitErr = proc.ErrWaitTimeout
+		}
+	}
+
+	// 鍏堣璇诲彇鍗忕▼鑷劧鎺掔┖锛涜嫢瀛愯繘绋嬬户鎵跨閬撳鑷翠笉缁撴潫锛屽叧闂绔€?	run.mu.Lock()
+	stdoutReader := run.stdoutReader
+	stderrReader := run.stderrReader
+	run.mu.Unlock()
+	readersDone := make(chan struct{})
+	go func() {
+		run.readers.Wait()
+		close(readersDone)
+	}()
+	select {
+	case <-readersDone:
+	case <-time.After(2 * time.Second):
+		if stdoutReader != nil {
+			stdoutReader.Close()
+		}
+		if stderrReader != nil {
+			stderrReader.Close()
+		}
+		// 璋冪敤鏂逛笉娑堣垂浜嬩欢鏃讹紝鍙栨秷 ctx 璁?emitter 閫€鍑恒€?		run.cancel()
+		<-readersDone
+	}
+	run.cancel()
+
+	_ = run.process.Close()
+	close(run.events)
+
+	run.mu.Lock()
+	cancelReason := run.cancelReason
+	outputLimit := run.outputLimit
+	stats := run.stats
+	startedAt := run.result.StartedAt
+	run.mu.Unlock()
+
+	final := buildResult(run, processResult, waitErr, cancelReason, outputLimit, stats, version, startedAt)
+	run.mu.Lock()
+	run.result = final
+	_ = run.setStateLocked(final.State)
+	close(run.done)
+	run.mu.Unlock()
+
+	runner.mu.Lock()
+	if runner.activeID == run.executionID {
+		runner.activeID = ""
+	}
+	runner.mu.Unlock()
+}
+
+func buildResult(
+	run *runState, processResult proc.Result, waitErr error,
+	cancelReason string, outputLimit bool, stats ParserStats,
+	version string, startedAt time.Time,
+) Result {
+	result := Result{
+		ExecutionID:      run.executionID,
+		TaskID:           run.taskID,
+		SessionID:        stats.SessionID,
+		ProcessExitCode:  processResult.ExitCode,
+		ToolFailures:     stats.ToolFailures,
+		PermissionDenied: stats.PermissionDenied,
+		RuntimeErrors:    stats.RuntimeErrors,
+		ParseErrors:      stats.ParseErrors,
+		OutputLimit:      outputLimit,
+		OpenCodeVersion:  version,
+		StartedAt:        startedAt,
+		EndedAt:          time.Now().UTC(),
+	}
+	switch cancelReason {
+	case "timeout":
+		result.State = StateTimedOut
+		result.Outcome = OutcomeTimedOut
+		result.ErrorCode = "timeout"
+		return result
+	case "cancelled":
+		result.State = StateCancelled
+		result.Outcome = OutcomeCancelled
+		result.ErrorCode = "cancelled"
+		return result
+	}
+	if outputLimit {
+		result.State = StateFailed
+		result.Outcome = OutcomeOutputLimit
+		result.ErrorCode = "output_limit"
+		return result
+	}
+	if waitErr != nil || processResult.Cancelled {
+		result.State = StateFailed
+		result.Outcome = OutcomeProcessError
+		result.ErrorCode = "process_error"
+		result.ErrorMessage = security.Redact(waitErrText(waitErr))
+		return result
+	}
+	if processResult.ExitCode != 0 {
+		result.State = StateFailed
+		result.Outcome = OutcomeProcessError
+		result.ErrorCode = "process_exit"
+		result.ErrorMessage = fmt.Sprintf("opencode exited with code %d", processResult.ExitCode)
+		return result
+	}
+	result.State = StateSucceeded
+	switch {
+	case stats.PermissionDenied > 0:
+		result.Outcome = OutcomePermissionDenied
+	case stats.ToolFailures > 0:
+		result.Outcome = OutcomeToolFailed
+	case stats.RuntimeErrors > 0:
+		result.Outcome = OutcomeRuntimeError
+	default:
+		result.Outcome = OutcomeCompleted
+	}
+	return result
+}
+
+func waitErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (run *runState) setStateLocked(next State) error {
+	if err := ValidateTransition(run.state, next); err != nil {
+		return err
+	}
+	run.state = next
+	return nil
+}
+
+func (run *runState) setState(next State) error {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.setStateLocked(next)
+}
+
+func (run *runState) requestCancel(reason string) bool {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.state != StateRunning && run.state != StateStarting {
+		return false
+	}
+	if err := run.setStateLocked(StateCancelling); err != nil {
+		return false
+	}
+	run.cancelReason = reason
+	run.cancel()
+	return true
+}
+
+func (runner *Runner) ensureVersion(ctx context.Context) (string, error) {
+	runner.versionMu.Lock()
+	defer runner.versionMu.Unlock()
+	if runner.version != "" {
+		return runner.version, nil
+	}
+	version, err := runner.probeVersion(ctx)
+	if err != nil {
+		return "", err
+	}
+	runner.version = version
+	return version, nil
+}
+
+func (runner *Runner) probeVersion(ctx context.Context) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, defaultVersionProbe)
+	defer cancel()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return "", fmt.Errorf("%w: create version pipe: %v", ErrOpenCodeUnavailable, err)
+	}
+	process, err := proc.Start(proc.Command{
+		Path:   runner.openCodePath,
+		Args:   []string{"--version"},
+		Dir:    os.TempDir(),
+		Env:    append(os.Environ(), runner.config.Env...),
+		Stdout: writer,
+		Stderr: writer,
+	})
+	writer.Close()
+	if err != nil {
+		reader.Close()
+		return "", fmt.Errorf("%w: start version probe: %v", ErrOpenCodeUnavailable, err)
+	}
+	output, readErr := io.ReadAll(io.LimitReader(reader, 4096))
+	reader.Close()
+	result, waitErr := process.Wait(probeCtx)
+	process.Close()
+	if readErr != nil || waitErr != nil || result.ExitCode != 0 {
+		return "", fmt.Errorf("%w: version probe failed", ErrOpenCodeUnavailable)
+	}
+	version := firstNonEmptyLine(string(output))
+	if version == "" {
+		return "", fmt.Errorf("%w: version output is empty", ErrOpenCodeUnavailable)
+	}
+	return version, nil
+}
+
+func resolveOpenCodePath(path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		trimmed = "opencode"
+	}
+	var resolved string
+	if filepath.IsAbs(trimmed) {
+		info, err := os.Stat(trimmed)
+		if err != nil || info.IsDir() {
+			return "", fmt.Errorf("%w: %s", ErrOpenCodeUnavailable, trimmed)
+		}
+		resolved = trimmed
+	} else {
+		found, err := exec.LookPath(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("%w: %s", ErrOpenCodeUnavailable, trimmed)
+		}
+		resolved = found
+	}
+	if filepath.Ext(resolved) != "" {
+		extension := strings.ToLower(filepath.Ext(resolved))
+		if extension == ".bat" || extension == ".cmd" || extension == ".ps1" {
+			return "", fmt.Errorf("%w: script launchers are not accepted", ErrOpenCodeUnavailable)
+		}
+	}
+	return resolved, nil
+}
+
+func firstNonEmptyLine(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+type emitter struct {
+	ctx         context.Context
+	events      chan Event
+	executionID string
+	taskID      string
+	maxPayload  int
+
+	mu        sync.Mutex
+	sequence  int64
+	sessionID string
+}
+
+func (emitter *emitter) emit(parsed ParsedEvent) error {
+	emitter.mu.Lock()
+	defer emitter.mu.Unlock()
+	emitter.sequence++
+	payload := parsed.Payload
+	if len(payload) > emitter.maxPayload {
+		payload = mustJSON(map[string]any{"truncated": true, "bytes": len(payload)})
+	}
+	raw := parsed.Raw
+	if len(raw) > emitter.maxPayload {
+		raw = append([]byte(nil), raw[:emitter.maxPayload]...)
+	}
+	if parsed.SessionID != "" {
+		emitter.sessionID = parsed.SessionID
+	}
+	timestamp := parsed.Timestamp
+	if timestamp.IsZero() {
+		timestamp = time.Now().UTC()
+	}
+	event := Event{
+		EventID:     fmt.Sprintf("%s-%d", emitter.executionID, emitter.sequence),
+		ExecutionID: emitter.executionID,
+		TaskID:      emitter.taskID,
+		Sequence:    emitter.sequence,
+		Type:        parsed.Type,
+		Timestamp:   timestamp,
+		SessionID:   emitter.sessionID,
+		RawType:     parsed.RawType,
+		Payload:     payload,
+		RawPayload:  raw,
+	}
+	select {
+	case emitter.events <- event:
+		return nil
+	case <-emitter.ctx.Done():
+		return emitter.ctx.Err()
+	}
+}
+
+========================================================================
+文件路径：workers/windows/internal/proc/proc_windows_test.go
+========================================================================
+//go:build windows
+
+package proc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// TestProcessHelper 鏄鍙楃杩涚▼浣跨敤鐨勬祴璇曡緟鍔╁叆鍙ｃ€?func TestProcessHelper(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	mode := os.Getenv("HELPER_MODE")
+	pidFile := os.Getenv("HELPER_PID_FILE")
+	if pidFile != "" {
+		file, err := os.OpenFile(pidFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err == nil {
+			fmt.Fprintf(file, "%d\n", os.Getpid())
+			file.Close()
+		}
+	}
+	if mode == "quick" {
+		os.Exit(0)
+	}
+	childMode := ""
+	switch mode {
+	case "parent":
+		childMode = "child"
+	case "child":
+		childMode = "grandchild"
+	}
+	if childMode != "" {
+		executable, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+		command := exec.Command(executable, "-test.run=TestProcessHelper")
+		command.Env = append(os.Environ(),
+			"GO_WANT_HELPER_PROCESS=1",
+			"HELPER_MODE="+childMode,
+			"HELPER_PID_FILE="+pidFile,
+		)
+		if err := command.Start(); err != nil {
+			os.Exit(3)
+		}
+	}
+	time.Sleep(60 * time.Second)
+	os.Exit(0)
+}
+
+func helperEnv(mode, pidFile string) []string {
+	return append(os.Environ(),
+		"GO_WANT_HELPER_PROCESS=1",
+		"HELPER_MODE="+mode,
+		"HELPER_PID_FILE="+pidFile,
+	)
+}
+
+func startHelper(t *testing.T, mode, pidFile string) *Process {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	process, err := Start(Command{
+		Path: executable,
+		Args: []string{"-test.run=TestProcessHelper"},
+		Env:  helperEnv(mode, pidFile),
+	})
+	if err != nil {
+		t.Fatalf("Start helper: %v", err)
+	}
+	t.Cleanup(func() {
+		process.Cancel()
+		process.Close()
+	})
+	return process
+}
+
+func waitForPIDs(t *testing.T, path string, count int) []uint32 {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			lines := strings.Fields(string(raw))
+			if len(lines) >= count {
+				pids := make([]uint32, 0, len(lines))
+				for _, line := range lines {
+					value, parseErr := strconv.ParseUint(line, 10, 32)
+					if parseErr == nil {
+						pids = append(pids, uint32(value))
+					}
+				}
+				if len(pids) >= count {
+					return pids
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d helper PIDs", count)
+	return nil
+}
+
+func processAlive(pid uint32) bool {
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(handle)
+	event, err := windows.WaitForSingleObject(handle, 0)
+	if err != nil {
+		return false
+	}
+	return event == uint32(windows.WAIT_TIMEOUT)
+}
+
+func waitForProcessesGone(t *testing.T, pids []uint32) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		alive := false
+		for _, pid := range pids {
+			if processAlive(pid) {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, pid := range pids {
+		if processAlive(pid) {
+			t.Errorf("process %d is still alive", pid)
+		}
+	}
+}
+
+func TestJobObjectContainsWholeTreeAndCancel(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pids.txt")
+	process := startHelper(t, "parent", pidFile)
+	if process.State() != StateRunning {
+		t.Fatalf("state = %s", process.State())
+	}
+	pids := waitForPIDs(t, pidFile, 3)
+
+	for _, pid := range pids {
+		contained, err := process.ContainsProcess(pid)
+		if err != nil {
+			t.Fatalf("ContainsProcess(%d): %v", pid, err)
+		}
+		if !contained {
+			t.Errorf("pid %d is not in job", pid)
+		}
+	}
+
+	if err := process.Cancel(); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := process.Wait(ctx)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if !result.Cancelled {
+		t.Errorf("result = %+v, want cancelled", result)
+	}
+	waitForProcessesGone(t, pids)
+}
+
+func TestJobObjectCloseKillsTree(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pids.txt")
+	process := startHelper(t, "parent", pidFile)
+	pids := waitForPIDs(t, pidFile, 3)
+	for _, pid := range pids {
+		contained, _ := process.ContainsProcess(pid)
+		if !contained {
+			t.Fatalf("pid %d is not in job", pid)
+		}
+	}
+
+	// 鍏抽棴 Job 鍙ユ焺浣嗕笉鏄惧紡 Terminate锛岄獙璇?KILL_ON_JOB_CLOSE銆?	if err := process.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitForProcessesGone(t, pids)
+}
+
+func TestJobObjectNormalExit(t *testing.T) {
+	process := startHelper(t, "quick", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := process.Wait(ctx)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.ExitCode != 0 || result.Cancelled {
+		t.Errorf("result = %+v", result)
+	}
+	if process.ExitCode() != 0 {
+		t.Errorf("ExitCode = %d", process.ExitCode())
+	}
+}
+
+func TestStartFailure(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.exe")
+	if _, err := Start(Command{Path: missing}); !errors.Is(err, ErrStartFailed) {
+		t.Fatalf("Start missing = %v, want ErrStartFailed", err)
+	}
+}
+
+func TestAssignFailureAbortsSuspendedProcess(t *testing.T) {
+	original := assignProcessToJob
+	t.Cleanup(func() { assignProcessToJob = original })
+	assignProcessToJob = func(windows.Handle, windows.Handle) error {
+		return errors.New("injected assign failure")
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "pids.txt")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	if _, err := Start(Command{
+		Path: executable,
+		Args: []string{"-test.run=TestProcessHelper"},
+		Env:  helperEnv("quick", pidFile),
+	}); !errors.Is(err, ErrStartFailed) {
+		t.Fatalf("Start with assign failure = %v", err)
+	}
+	if _, err := os.Stat(pidFile); err == nil {
+		t.Error("suspended helper executed user code before assign")
+	}
+}
+
+func TestResumeFailureAbortsProcess(t *testing.T) {
+	original := resumeThreadHandle
+	t.Cleanup(func() { resumeThreadHandle = original })
+	resumeThreadHandle = func(windows.Handle) (uint32, error) {
+		return 0, errors.New("injected resume failure")
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "pids.txt")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	if _, err := Start(Command{
+		Path: executable,
+		Args: []string{"-test.run=TestProcessHelper"},
+		Env:  helperEnv("quick", pidFile),
+	}); !errors.Is(err, ErrStartFailed) {
+		t.Fatalf("Start with resume failure = %v", err)
+	}
+	if _, err := os.Stat(pidFile); err == nil {
+		t.Error("helper executed after failed resume")
+	}
+}
+
+func TestConcurrentCancel(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pids.txt")
+	process := startHelper(t, "parent", pidFile)
+	pids := waitForPIDs(t, pidFile, 3)
+
+	var waitGroup sync.WaitGroup
+	errs := make([]error, 8)
+	for index := range errs {
+		waitGroup.Add(1)
+		go func(slot int) {
+			defer waitGroup.Done()
+			errs[slot] = process.Cancel()
+		}(index)
+	}
+	waitGroup.Wait()
+	for index, err := range errs {
+		if err != nil {
+			t.Errorf("cancel %d = %v", index, err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := process.Wait(ctx)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if !result.Cancelled {
+		t.Error("result not marked cancelled")
+	}
+	waitForProcessesGone(t, pids)
+}
+
+func TestCancelAndWaitConcurrent(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pids.txt")
+	process := startHelper(t, "parent", pidFile)
+	pids := waitForPIDs(t, pidFile, 3)
+
+	waitResult := make(chan Result, 1)
+	waitError := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		result, err := process.Wait(ctx)
+		waitResult <- result
+		waitError <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := process.Cancel(); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	result := <-waitResult
+	if err := <-waitError; err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if !result.Cancelled {
+		t.Error("result not marked cancelled")
+	}
+	waitForProcessesGone(t, pids)
+}
+
+func TestProcessHandleCountIsStable(t *testing.T) {
+	before := currentHandleCount(t)
+	for index := 0; index < 10; index++ {
+		process := startHelper(t, "quick", "")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if _, err := process.Wait(ctx); err != nil {
+			cancel()
+			t.Fatalf("Wait %d: %v", index, err)
+		}
+		cancel()
+		process.Close()
+	}
+	after := currentHandleCount(t)
+	if after > before+4 {
+		t.Errorf("handle count grew from %d to %d", before, after)
+	}
+}
+
+var getProcessHandleCount = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessHandleCount")
+
+func currentHandleCount(t *testing.T) uint32 {
+	t.Helper()
+	var count uint32
+	result, _, callErr := getProcessHandleCount.Call(
+		uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&count)))
+	if result == 0 {
+		t.Fatalf("GetProcessHandleCount: %v", callErr)
+	}
+	return count
+}
+
+========================================================================
+文件路径：workers/windows/internal/runtime/opencode/runner_test.go
+========================================================================
+package opencode
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/acmpjob/ai-agent-platform/workers/windows/internal/verify"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("OPENCODE_HELPER") == "1" {
+		runOpenCodeHelper()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func runOpenCodeHelper() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "--version" {
+		fmt.Println("opencode v9.9.9")
+		return
+	}
+	scenario := os.Getenv("OPENCODE_SCENARIO")
+	session := `"sessionID":"ses_helper123"`
+	switch scenario {
+	case "normal":
+		fmt.Println(`{"type":"step_start","timestamp":1796863377018,` + session + `,"part":{"type":"step-start"}}`)
+		fmt.Println(`{"type":"text","timestamp":1796863380380,` + session + `,"part":{"type":"text","text":"OK"}}`)
+		fmt.Println(`{"type":"tool_use","timestamp":1796863396386,` + session + `,"part":{"type":"tool","tool":"shell","state":{"status":"completed","metadata":{"metadata":{"exit":0}}}}}`)
+		fmt.Println(`{"type":"step_finish","timestamp":1796863400000,` + session + `,"part":{"reason":"stop"}}`)
+	case "tool_failure":
+		fmt.Println(`{"type":"tool_use","timestamp":1796863396386,` + session + `,"part":{"type":"tool","tool":"shell","state":{"status":"completed","metadata":{"metadata":{"exit":1}}}}}`)
+		fmt.Println(`{"type":"text","timestamp":1796863400000,` + session + `,"part":{"type":"text","text":"command failed"}}`)
+	case "permission":
+		fmt.Println(`{"type":"tool_use","timestamp":1796863396386,` + session + `,"part":{"type":"tool","tool":"shell","state":{"status":"error","error":"This non-interactive run cannot ask the user for permission"}}}`)
+	case "runtime_error":
+		fmt.Println(`{"type":"error","timestamp":1796863400000,` + session + `,"part":{"message":"model request failed"}}`)
+	case "process_failure":
+		fmt.Println(`{"type":"text","timestamp":1796863400000,` + session + `,"part":{"type":"text","text":"partial"}}`)
+		os.Exit(3)
+	case "sleep":
+		fmt.Println(`{"type":"text","timestamp":1796863400000,` + session + `,"part":{"type":"text","text":"sleeping"}}`)
+		time.Sleep(60 * time.Second)
+	case "stderr":
+		fmt.Fprintln(os.Stderr, "diagnostic ct_abcdefgh")
+		fmt.Println(`{"type":"text","timestamp":1796863400000,` + session + `,"part":{"type":"text","text":"ok"}}`)
+	case "large":
+		for index := 0; index < 1000; index++ {
+			fmt.Fprintln(os.Stdout, `{"type":"text","timestamp":1796863400000,`+session+`,"part":{"type":"text","text":"line"}}`)
+		}
+		for index := 0; index < 1000; index++ {
+			fmt.Fprintln(os.Stderr, "stderr line")
+		}
+	case "output_limit":
+		for index := 0; index < 2000; index++ {
+			fmt.Fprintln(os.Stdout, `{"type":"text","timestamp":1796863400000,`+session+`,"part":{"type":"text","text":"0123456789"}}`)
+		}
+	case "orphan_child":
+		executable, _ := os.Executable()
+		child := exec.Command(executable, "-test.run=TestMain")
+		child.Env = append(os.Environ(), "OPENCODE_HELPER=1", "OPENCODE_SCENARIO=hold")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		_ = child.Start()
+		fmt.Println(`{"type":"text","timestamp":1796863400000,` + session + `,"part":{"type":"text","text":"parent done"}}`)
+	case "hold":
+		time.Sleep(60 * time.Second)
+	}
+	os.Exit(0)
+}
+
+func newTestRunner(t *testing.T, scenario string, overrides func(*Config)) (*Runner, Request) {
+	t.Helper()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "projects")
+	repo := filepath.Join(allowedRoot, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit := func(arguments ...string) {
+		command := exec.Command(gitPath, append([]string{"-C", repo}, arguments...)...)
+		command.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", arguments, err, output)
+		}
+	}
+	runGit("init", "-q")
+	runGit("commit", "-q", "--allow-empty", "-m", "init")
+
+	gitValidator, err := verify.NewGitValidator(gitPath, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewGitValidator: %v", err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	config := Config{
+		OpenCodePath:    executable,
+		GitValidator:    gitValidator,
+		AllowedRoots:    []string{allowedRoot},
+		DefaultModel:    "test/model",
+		Timeout:         10 * time.Second,
+		ExpectedVersion: "opencode v9.9.9",
+		Env: append(os.Environ(),
+			"OPENCODE_HELPER=1", "OPENCODE_SCENARIO="+scenario),
+	}
+	if overrides != nil {
+		overrides(&config)
+	}
+	runner, err := NewRunner(config)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	executionID := newTestUUID(t)
+	taskID := newTestUUID(t)
+	return runner, Request{
+		ExecutionID: executionID,
+		TaskID:      taskID,
+		ProjectRoot: repo,
+		Prompt:      "test prompt",
+		Model:       "test/model",
+	}
+}
+
+func newTestUUID(t *testing.T) string {
+	t.Helper()
+	id, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("uuid: %v", err)
+	}
+	return id.String()
+}
+
+func drainEvents(t *testing.T, events <-chan Event) []Event {
+	t.Helper()
+	var collected []Event
+	for event := range events {
+		collected = append(collected, event)
+	}
+	return collected
+}
+
+func TestRunnerNormalExecution(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	collected := drainEvents(t, events)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := runner.Wait(ctx, request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateSucceeded || result.Outcome != OutcomeCompleted ||
+		result.ProcessExitCode != 0 || result.SessionID != "ses_helper123" {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.OpenCodeVersion != "opencode v9.9.9" {
+		t.Errorf("version = %s", result.OpenCodeVersion)
+	}
+	if len(collected) < 5 {
+		t.Errorf("events = %d, want >= 5", len(collected))
+	}
+	for index, event := range collected {
+		if event.Sequence != int64(index+1) {
+			t.Errorf("event %d sequence = %d", index, event.Sequence)
+		}
+		if event.EventID == "" || event.ExecutionID != request.ExecutionID {
+			t.Errorf("event %d identity = %+v", index, event)
+		}
+	}
+}
+
+func TestRunnerToolFailureWithZeroExit(t *testing.T) {
+	runner, request := newTestRunner(t, "tool_failure", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.ProcessExitCode != 0 || result.State != StateSucceeded {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.Outcome != OutcomeToolFailed || result.ToolFailures == 0 {
+		t.Errorf("outcome = %s failures = %d", result.Outcome, result.ToolFailures)
+	}
+}
+
+func TestRunnerPermissionDenied(t *testing.T) {
+	runner, request := newTestRunner(t, "permission", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Outcome != OutcomePermissionDenied || result.PermissionDenied == 0 {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestRunnerRuntimeError(t *testing.T) {
+	runner, request := newTestRunner(t, "runtime_error", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.Outcome != OutcomeRuntimeError || result.RuntimeErrors == 0 {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestRunnerProcessFailure(t *testing.T) {
+	runner, request := newTestRunner(t, "process_failure", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateFailed || result.Outcome != OutcomeProcessError ||
+		result.ProcessExitCode != 3 {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestRunnerTimeout(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	request.Timeout = 200 * time.Millisecond
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateTimedOut || result.Outcome != OutcomeTimedOut {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestRunnerCancelIdempotent(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// 绛夊埌鑷冲皯涓€涓簨浠讹紝纭繚杩涚▼宸插紑濮嬭緭鍑恒€?	select {
+	case <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event received")
+	}
+	if err := runner.Cancel(request.ExecutionID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if err := runner.Cancel(request.ExecutionID); err != nil {
+		t.Fatalf("second Cancel: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateCancelled || result.Outcome != OutcomeCancelled {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestRunnerRejectsSecondExecution(t *testing.T) {
+	runner, first := newTestRunner(t, "sleep", nil)
+	firstEvents, err := runner.Run(context.Background(), first)
+	if err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	second := first
+	second.ExecutionID = newTestUUID(t)
+	if _, err := runner.Run(context.Background(), second); !errors.Is(
+		err, ErrExecutionActive) {
+		t.Fatalf("second Run = %v", err)
+	}
+	_ = runner.Cancel(first.ExecutionID)
+	drainEvents(t, firstEvents)
+	runner.Wait(context.Background(), first.ExecutionID)
+}
+
+func TestRunnerInvalidRequest(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	request.ExecutionID = "not-an-id"
+	request.TaskID = "not-an-id"
+	if _, err := runner.Run(context.Background(), request); !errors.Is(
+		err, ErrInvalidRequest) {
+		t.Fatalf("invalid request = %v", err)
+	}
+}
+
+func TestRunnerVersionMismatch(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", func(config *Config) {
+		config.ExpectedVersion = "opencode v0.0.0"
+	})
+	if _, err := runner.Run(context.Background(), request); !errors.Is(
+		err, ErrVersionMismatch) {
+		t.Fatalf("version mismatch = %v", err)
+	}
+}
+
+func TestRunnerOutputLimit(t *testing.T) {
+	runner, request := newTestRunner(t, "output_limit", func(config *Config) {
+		config.MaxOutputBytes = 1024
+	})
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if !result.OutputLimit || result.Outcome != OutcomeOutputLimit {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestRunnerLargeStdoutAndStderr(t *testing.T) {
+	runner, request := newTestRunner(t, "large", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var stdoutEvents, stderrEvents int
+	for event := range events {
+		switch event.Type {
+		case EventText:
+			stdoutEvents++
+		case EventStderr:
+			stderrEvents++
+		}
+	}
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateSucceeded {
+		t.Errorf("result = %+v", result)
+	}
+	if stdoutEvents == 0 || stderrEvents == 0 {
+		t.Errorf("stdout/stderr events = %d/%d", stdoutEvents, stderrEvents)
+	}
+}
+
+func TestRunnerStderrRedaction(t *testing.T) {
+	runner, request := newTestRunner(t, "stderr", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var payloads []string
+	for event := range events {
+		if event.Type == EventStderr {
+			payloads = append(payloads, string(event.Payload))
+		}
+	}
+	runner.Wait(context.Background(), request.ExecutionID)
+	if len(payloads) == 0 {
+		t.Fatal("no stderr event")
+	}
+	for _, payload := range payloads {
+		if strings.Contains(payload, "ct_abcdefgh") {
+			t.Errorf("stderr leaked secret: %s", payload)
+		}
+	}
+}
+
+func TestRunnerOrphanChildDoesNotBlock(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("orphan child pipe test requires Windows Job Object")
+	}
+	runner, request := newTestRunner(t, "orphan_child", nil)
+	started := time.Now()
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateSucceeded {
+		t.Errorf("result = %+v", result)
+	}
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Errorf("runner waited too long: %s", elapsed)
+	}
+}
+
+func TestRunnerConcurrentCancel(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var waitGroup sync.WaitGroup
+	for index := 0; index < 8; index++ {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			_ = runner.Cancel(request.ExecutionID)
+		}()
+	}
+	waitGroup.Wait()
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateCancelled {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestEventPayloadIsJSON(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for event := range events {
+		if len(event.Payload) == 0 {
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(event.Payload, &value); err != nil {
+			t.Errorf("event %s payload invalid JSON: %v", event.Type, err)
+		}
+	}
+	runner.Wait(context.Background(), request.ExecutionID)
+}

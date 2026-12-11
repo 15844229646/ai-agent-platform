@@ -75,9 +75,10 @@ main
   "opencode_serve_port": 0,
   "default_model": "commandcode/deepseek/deepseek-v4.1-flash",
   "allowed_roots": ["D:\\.AcmpJob"],
-  "poll_interval_seconds": 5,
   "heartbeat_interval_seconds": 10,
-  "task_timeout_seconds": 1800,
+  "claim_poll_seconds": 5,
+  "lease_renew_seconds": 60,
+  "run_timeout_seconds": 1800,
   "opencode_flags": ["--auto"],
   "log_batch_size": 50,
   "log_batch_interval_ms": 500
@@ -88,6 +89,8 @@ main
 - `allowed_roots`：实际生效 = **本地 ∩ Hub**（取更窄）。
 - `opencode_serve_port`：0 = 由系统分配空闲端口（`interactive` 模式）。
 - 模型密钥不在这里，OpenCode 自己管理。
+- **没有 `task_timeout_seconds`**（P2 U3 已删除该虚假承诺）：执行截止 = `min(剩余租约, run_timeout_seconds)`，租约只由 Hub 返回值刷新，Worker 不自创任务超时。
+- `supported_models` 为空表示不限模型（Hub 不按模型过滤）；非空时 Hub 按模型过滤候选，`default_model` 非空时必须在 `supported_models` 内。
 
 ## 4. 启动自检
 
@@ -167,7 +170,7 @@ Worker 必须 `cmd.Dir = projectRootPath`。
      interactive   → opencode serve + session prompt
 7. 边读边上报 logs / steps / commands（全部带 execution_id）
    心跳每 10s 带 execution_id + claim_token 续租
-8. 超时看守（task_timeout_seconds）→ 杀进程树
+8. 超时看守（`min(剩余租约, run_timeout_seconds)`，不自创 `task_timeout`）→ 杀进程树
 9. 进程退出，记录 exit code
 10. 采集结束：status --porcelain、diff HEAD
 11. test_command 非空 → 执行并采集
@@ -350,7 +353,7 @@ opencode serve --hostname 127.0.0.1 --port <port>
      长轮询 GET /worker/tasks/{id}/approvals/{approvalId}/wait
        approved          → reply "once"   → POST /worker/tasks/{id}/approvals/{aid}/reply-confirm {reply_status:"once"}
        rejected/expired/cancelled → reply "reject" → reply-confirm {reply_status:"reject"}
-       pending（超时）    → 继续长轮询，但总时长受 task_timeout 约束
+       pending（超时）    → 继续长轮询，但总时长受租约与 run_timeout 约束（不自创 task_timeout）
 6. 会话空闲 → 采集产物 → 上报 review
 7. 关闭 serve（仅当本任务自己启动的）
 ```
@@ -473,7 +476,7 @@ Hub 只存储与展示，不解析命令做安全决策。理由：判断放在�
 |---|---|---|
 | 人工取消 | 心跳 `cancel_task_ids` | 杀进程树 → 采现场 → 上报 `cancelled` |
 | 租约丢失 | 心跳 `abandon_task_ids` | 杀进程树 → **不上报**（已无权） |
-| 本地超时 | `task_timeout_seconds` | 杀进程树 → 上报 `failed`/timeout |
+| 本地超时 | `min(剩余租约, run_timeout_seconds)` | 杀进程树 → 上报 `failed`/timeout |
 | Ctrl+C | 信号 | 杀进程树 → `release` → 退出 |
 | Hub 强制取消 | 宽限期超时后已改状态 | 下次上报得 409 → 丢弃本地结果 |
 
@@ -596,7 +599,8 @@ T+90   Worker 网络恢复，子进程还在跑，继续 POST /logs
 
 ```text
 workers/windows/
-├── main.go                     装配：配置、锁、配对、循环
+├── main.go                     装配：配置、锁、配对、循环（含 run 自动执行入口）
+├── run_loop.go                 P3 W1 主循环：Claim→Runner→回传
 ├── config.go                   配置加载
 ├── internal/
 │   ├── client/                 Hub HTTP 客户端（重试、Token、心跳续租）
@@ -613,6 +617,23 @@ workers/windows/
 │   └── report/                 批量上报队列 + 待上报落盘 + 失租清理
 └── worker.example.json
 ```
+
+## 13.1 实现状态（P3 W1，2026-12-11）
+
+> 与代码 `workers/windows/run_loop.go` / `main.go` 的 `run` 命令对齐；只记已落地能力，不把设计目标写成已完成。
+
+**已实现（`agent-worker run`）**：
+
+- 自动轮询：`Claim → Start → Runner(opencode run) → Collector(JSONL 落盘) → Flush → Complete/Fail/Release`，`capacity=1` 由同步主循环 + `execstate` 占用 + Runner 单活动三重守卫；本地槽位忙时在 Claim **之前**拦截（不发 Claim），防泄漏 execution。
+- 续租：单一 goroutine 按 `lease_renew_seconds` 串行调 `Renew`，成功才用 Hub 返回的 `lease_expires_at` 刷新本地截止并落盘；`cancel_requested` / 租约丢失（`execution_ended`/`lease_expired`/`not_lease_holder`/`execution_not_found`）时取消 Runner 并安全收尾；LOST 后不作有效 Complete/Fail 上报，迟到结果只记录不覆盖新状态。无 fencing token 的双执行窗口不可消除（U1），Worker 不声称已消除。
+- 回传顺序：`Finalize → Flush(有界) → 结束报告` 不可颠倒；Flush 未达 Hub 确认不宣称成功，降级 `Fail(upload_incomplete)`（取消优先于上传失败分类）；退码 0 / `OutcomeCompleted` 不能解除 U2 的 `approved` fail-closed（`failed(approval_delivery_unknown)`，取消优先落 `cancelled`），Hub 状态机仍是决定方。
+- 路径交集：Hub 返回 `root_path` 经 `verify.ValidateProjectRoot`（真实路径 + `filepath.Rel`）通过才执行；越界直接 `Fail(project_outside_allowed_roots)` 不启动子进程。产物策略拒绝越界/`DataDir` 内/敏感文件（Collector 内置）。
+- 关停：父信号取消标记本轮 shutdown，取消 Runner 后走 `Release`（不伪造完成）；进程中途重启后旧轮次 Claim Token 不落盘不可恢复，启动 `run` 时明确拒绝并提示由 Hub 租约 Sweep 回收，不伪装续跑。
+- Prompt/模型映射：Prompt = 任务 `description`（空用 `title`，两者皆空明确失败不编造）；模型 = Hub `task.model`（空用配置 `default_model`，仍空明确失败不假定模型名）。
+
+**已测试（真实 Hub + 本地 Runner 替身，验 DB 终态）**：happy path → `review`；工具失败（exit 0）→ `failed(tool_failed)`；取消（Renew 观察 `cancel_requested`）→ `cancelled`；空队列/Claim 未知不启 Runner；上传失败不伪造成成功；LOST 不 Complete；槽位忙不双启；关停 Release。Windows Job Object 进程树终止、JSONL 解析与上传重试等组件另有单元测试（见 `run_loop_test.go` 与各 `internal/*_test.go`）。
+
+**仅有接口 / 尚未实现（P4 及以后，W1 不做）**：OpenCode Serve 启动管理、Serve SSE 订阅、`permission.asked`/`permission.replied` 处理、permission reconciliation、Hub–Serve 完整审批桥接、把 `tool.success`/`tool.failed` 变可信确认协议、`always` 自动审批、ChatGPT 网页直控本地 Worker 的远程 MCP、P5 Hardening。文档的 `interactive` 流程、§9/§14.6 Serve 实测项仍待 P4 以真实样本验收，不得当作已实现。
 
 ## 14. 实测结论与待验证事项
 

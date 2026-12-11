@@ -545,6 +545,16 @@ func (service *Service) createApprovalInternal(
 	ctx context.Context, projectID, taskID, executionID string,
 	input CreateApprovalInput, requireLease bool,
 ) (*ApprovalRecord, bool, error) {
+	return service.createApprovalInternalWorker(ctx, projectID, taskID, executionID, input, requireLease, nil)
+}
+
+// createApprovalInternalWorker 在同一 WriteTx 内先执行可选 Worker 校验
+// （身份/Claim Token/active/lease/cancel），再做 Scope 与插入，消除校验后窗口。
+func (service *Service) createApprovalInternalWorker(
+	ctx context.Context, projectID, taskID, executionID string,
+	input CreateApprovalInput, requireLease bool,
+	workerVerify func(ctx context.Context, tx *sql.Tx, now time.Time) (string, string, time.Time, error),
+) (*ApprovalRecord, bool, error) {
 	action := strings.TrimSpace(input.Action)
 	if action == "" {
 		return nil, false, fmt.Errorf("%w: action must not be empty", ErrInvalidApprovalInput)
@@ -619,6 +629,16 @@ func (service *Service) createApprovalInternal(
 		return nil, false, fmt.Errorf("begin approval create transaction: %w", err)
 	}
 	defer tx.Rollback()
+
+	if workerVerify != nil {
+		derivedProjectID, derivedTaskID, derivedLease, verifyErr := workerVerify(ctx, tx, now)
+		if verifyErr != nil {
+			return nil, false, verifyErr
+		}
+		projectID = derivedProjectID
+		taskID = derivedTaskID
+		_ = derivedLease
+	}
 
 	if _, err := service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID); err != nil {
 		return nil, false, err
@@ -932,17 +952,37 @@ func (service *Service) DecideApproval(
 		if err := markExecutionApprovalsUnknown(ctx, tx, scope.ExecutionID, now); err != nil {
 			return nil, fmt.Errorf("mark unconfirmed approvals on approval rejection: %w", err)
 		}
+		// U2：同轮另有 approved 审批时拒绝不得绕过 Fail-Closed 命名与证据：
+		// 任务落 failed(approval_delivery_unknown)，execution 以 approval_delivery_unknown 结束。
+		hasApproved, probeErr := hasUnconfirmedApprovedApproval(ctx, tx, scope.ExecutionID)
+		if probeErr != nil {
+			return nil, fmt.Errorf("probe approved approvals on rejection: %w", probeErr)
+		}
+		taskErrorCode := "approval_rejected"
+		taskErrorMessage := "approval was rejected"
+		execEndReason := "approval_rejected"
+		if hasApproved {
+			taskErrorCode = "approval_delivery_unknown"
+			taskErrorMessage = "approved approval was not confirmed before execution ended"
+			execEndReason = "approval_delivery_unknown"
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_executions SET outcome = 'failed', end_reason = ?, updated_at = ?
+				 WHERE id = ?`,
+				execEndReason, domain.FormatTime(now), scope.ExecutionID); err != nil {
+				return nil, fmt.Errorf("rewrite execution outcome on rejection fail-closed: %w", err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks
 			   SET status = 'failed',
-			       error_code = 'approval_rejected',
-			       error_message = 'approval was rejected',
+			       error_code = ?,
+			       error_message = ?,
 			       finished_at = ?,
 			       agent_id = NULL,
 			       current_execution_id = NULL,
 			       updated_at = ?
 			 WHERE id = ?`,
-			domain.FormatTime(now), domain.FormatTime(now), scope.TaskID); err != nil {
+			taskErrorCode, taskErrorMessage, domain.FormatTime(now), domain.FormatTime(now), scope.TaskID); err != nil {
 			return nil, fmt.Errorf("fail task on approval rejection: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `

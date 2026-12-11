@@ -25,6 +25,7 @@ type Snapshot struct {
 	Phase           string     `json:"phase"`
 	LastHeartbeatAt *time.Time `json:"last_heartbeat_at"`
 	LastRenewAt     *time.Time `json:"last_renew_at"`
+	LeaseExpiresAt  *time.Time `json:"lease_expires_at"`
 	RuntimePID      int        `json:"runtime_pid"`
 	UpdatedAt       time.Time  `json:"updated_at"`
 }
@@ -56,11 +57,26 @@ func Open(path string) (*Manager, error) {
 	return manager, nil
 }
 
-// Snapshot 返回状态副本。
+// Snapshot 返回状态副本（时间指针深拷贝，外部修改不影响 Manager 内部状态）。
 func (manager *Manager) Snapshot() Snapshot {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
-	return manager.data
+	return cloneSnapshot(manager.data)
+}
+
+func cloneSnapshot(snapshot Snapshot) Snapshot {
+	snapshot.LastHeartbeatAt = cloneTimePointer(snapshot.LastHeartbeatAt)
+	snapshot.LastRenewAt = cloneTimePointer(snapshot.LastRenewAt)
+	snapshot.LeaseExpiresAt = cloneTimePointer(snapshot.LeaseExpiresAt)
+	return snapshot
+}
+
+func cloneTimePointer(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
 }
 
 // BeginExecution 在当前 Worker 上占用唯一执行槽位。
@@ -79,6 +95,7 @@ func (manager *Manager) BeginExecution(
 	next.ProjectRoot = projectRoot
 	next.Phase = "claimed"
 	next.LastRenewAt = nil
+	next.LeaseExpiresAt = nil
 	next.RuntimePID = 0
 	next.UpdatedAt = manager.now().UTC()
 	return manager.persistLocked(next)
@@ -120,6 +137,20 @@ func (manager *Manager) MarkRenew(at time.Time) error {
 	return manager.persistLocked(next)
 }
 
+// SetLeaseExpiresAt 记录 Hub 返回的当前租约到期时间；调用方不得自行延长。
+func (manager *Manager) SetLeaseExpiresAt(at time.Time) error {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if !manager.data.Active() {
+		return errors.New("no active execution")
+	}
+	next := manager.data
+	next.LeaseExpiresAt = timePointer(at.UTC())
+	next.LastRenewAt = timePointer(manager.now().UTC())
+	next.UpdatedAt = manager.now().UTC()
+	return manager.persistLocked(next)
+}
+
 // SetRuntimePID 记录 Runtime 进程 ID（本阶段为预留字段）。
 func (manager *Manager) SetRuntimePID(pid int) error {
 	manager.mu.Lock()
@@ -140,6 +171,7 @@ func (manager *Manager) EndExecution() error {
 	next.ProjectRoot = ""
 	next.Phase = ""
 	next.LastRenewAt = nil
+	next.LeaseExpiresAt = nil
 	next.RuntimePID = 0
 	next.UpdatedAt = manager.now().UTC()
 	return manager.persistLocked(next)

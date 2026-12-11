@@ -282,6 +282,13 @@ go build -o agent-worker.exe .\workers\windows
 
 ---
 
+### P3 W1 进展（2026-12-11）
+
+- **已实现**：`agent-worker run` 自动执行主循环（Claim→Start→Runner→Collector→Flush→Complete/Fail/Release），`capacity=1` 三重守卫、单一 goroutine 续租、LOST 安全收尾、关停 Release、路径交集与产物隔离；不自创 `task_timeout`（U3），退码 0 不解除 U2 fail-closed。
+- **已测试**：真实 Hub（临时 DB + httptest）+ 本地 Runner 替身验 DB 终态——`review` / `failed(tool_failed)` / `cancelled` / 空队列不启 Runner / 上传失败不伪成功 / LOST 不 Complete / 槽位忙不双启 / 关停 Release（`workers/windows/run_loop_test.go`）。本机无 C 编译器，`-race` 标 NOT EXECUTED 待 CI 复验。
+- **未实现（P4）**：Serve 启动管理、SSE 订阅、permission 处理/reconciliation、Hub–Serve 审批桥接、可信工具确认协议、`always`、远程 MCP 直控、P5 Hardening。Serve §14.6 M1–M6 仍未实测，仅阻塞 P4。
+- 文档：`docs/agent-design.md` §3/§6/§13.1 已同步实现状态。
+
 ## 第四阶段：Web 控制台
 
 ### 范围

@@ -83,6 +83,8 @@ type uploadTarget struct {
 	lastErr    error
 	stopped    bool
 	running    bool
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 type uploadDisposition int
@@ -148,8 +150,19 @@ func (uploader *Uploader) Register(executionID, claimToken string) error {
 		target = &uploadTarget{trigger: make(chan struct{}, 1)}
 		uploader.targets[executionID] = target
 	}
+	if target.cancel != nil {
+		target.cancel()
+	}
+	parent := uploader.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	execCtx, execCancel := context.WithCancel(parent)
+	target.ctx = execCtx
+	target.cancel = execCancel
 	target.claimToken = claimToken
 	target.stopped = false
+	target.lastErr = nil
 	started := uploader.started
 	uploader.mu.Unlock()
 
@@ -178,6 +191,60 @@ func (uploader *Uploader) Start(ctx context.Context) error {
 		uploader.startTarget(executionID, target)
 	}
 	return nil
+}
+
+// Unregister 注销某个 Execution 的上传目标：清空 Claim Token 并停止其循环。
+// 已落盘事件不会被删除；注销后该 Execution 不再被 Flush 等待。
+func (uploader *Uploader) Unregister(executionID string) {
+	uploader.mu.Lock()
+	target := uploader.targets[executionID]
+	var cancel context.CancelFunc
+	if target != nil {
+		target.claimToken = ""
+		target.stopped = true
+		cancel = target.cancel
+		target.cancel = nil
+		target.ctx = nil
+		delete(uploader.targets, executionID)
+	}
+	uploader.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if target != nil {
+		select {
+		case target.trigger <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// execContextFor 返回该 execution 的上传 context；未注册或已取消时返回可判定的错误上下文。
+func (uploader *Uploader) execContextFor(executionID string) (context.Context, *uploadTarget) {
+	uploader.mu.Lock()
+	defer uploader.mu.Unlock()
+	target := uploader.targets[executionID]
+	if target == nil {
+		return nil, nil
+	}
+	if target.ctx == nil {
+		return uploader.ctx, target
+	}
+	return target.ctx, target
+}
+
+// CancelExecution 取消该 execution 的上传 context；在途 process/uploadBatch 感知取消后释放批次。
+func (uploader *Uploader) CancelExecution(executionID string) {
+	uploader.mu.Lock()
+	target := uploader.targets[executionID]
+	var cancel context.CancelFunc
+	if target != nil {
+		cancel = target.cancel
+	}
+	uploader.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // Notify 提示某个 Execution 有新事件；非阻塞。
@@ -223,17 +290,30 @@ func (uploader *Uploader) claimTokenFor(target *uploadTarget) string {
 
 func (uploader *Uploader) runLoop(executionID string, target *uploadTarget) {
 	for {
+		execCtx, _ := uploader.execContextFor(executionID)
+		if execCtx == nil {
+			execCtx = uploader.ctx
+		}
+		if execCtx == nil {
+			return
+		}
 		select {
-		case <-uploader.ctx.Done():
+		case <-execCtx.Done():
 			return
 		default:
 		}
 		select {
 		case uploader.semaphore <- struct{}{}:
+		case <-execCtx.Done():
+			return
 		case <-uploader.ctx.Done():
 			return
 		}
-		err := uploader.process(uploader.ctx, executionID, uploader.claimTokenFor(target))
+		if execCtx.Err() != nil {
+			<-uploader.semaphore
+			return
+		}
+		err := uploader.process(execCtx, executionID, uploader.claimTokenFor(target))
 		<-uploader.semaphore
 
 		uploader.mu.Lock()
@@ -248,7 +328,12 @@ func (uploader *Uploader) runLoop(executionID string, target *uploadTarget) {
 		if stopped {
 			return
 		}
+		if execCtx.Err() != nil {
+			return
+		}
 		select {
+		case <-execCtx.Done():
+			return
 		case <-uploader.ctx.Done():
 			return
 		case <-target.trigger:
@@ -267,6 +352,9 @@ func (uploader *Uploader) ProcessOnce(
 
 func (uploader *Uploader) process(ctx context.Context, executionID, claimToken string) error {
 	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		kind, err := uploader.config.Store.NextPendingKind(executionID)
 		if err != nil {
 			return err
@@ -302,6 +390,10 @@ func (uploader *Uploader) uploadBatch(
 ) error {
 	attempt := 0
 	for {
+		if ctx.Err() != nil {
+			uploader.releaseBatch(executionID, batch, ctx.Err())
+			return ctx.Err()
+		}
 		err := uploader.uploadOnce(ctx, executionID, claimToken, batch)
 		disposition := classifyUploadError(err, batch[0].Kind)
 		switch disposition {

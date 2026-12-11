@@ -208,6 +208,19 @@ func (service *Service) expirePendingApprovals(ctx context.Context, now time.Tim
 		}
 	}
 
+	// 按 execution 去重：无残余 pending 且任务仍 waiting_approval 时恢复 running（同事务）。
+	// 已 cancelled/终态任务不恢复（谓词限定 status='waiting_approval'）。
+	seenExecution := make(map[string]bool)
+	for _, item := range expired {
+		if seenExecution[item.executionID] {
+			continue
+		}
+		seenExecution[item.executionID] = true
+		if err := revertTaskFromWaitingTx(ctx, tx, item.taskID, item.executionID, now); err != nil {
+			return 0, err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit approval expiry sweep: %w", err)
 	}

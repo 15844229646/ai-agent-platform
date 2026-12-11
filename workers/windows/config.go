@@ -30,6 +30,11 @@ type Config struct {
 	GitPath                  string   `json:"git_path"`
 	GitTimeoutSeconds        int      `json:"git_timeout_seconds"`
 	MaxConcurrency           int      `json:"max_concurrency"`
+	OpenCodePath             string   `json:"opencode_path"`
+	DefaultModel             string   `json:"default_model"`
+	SupportedModels          []string `json:"supported_models"`
+	RunTimeoutSeconds        int      `json:"run_timeout_seconds"`
+	ExpectedOpenCodeVersion  string   `json:"expected_opencode_version"`
 }
 
 // DefaultConfig 返回不包含任何凭据的默认配置。
@@ -48,6 +53,8 @@ func DefaultConfig() Config {
 		GitPath:                  "git",
 		GitTimeoutSeconds:        15,
 		MaxConcurrency:           1,
+		OpenCodePath:             "opencode",
+		RunTimeoutSeconds:        1800,
 	}
 }
 
@@ -161,6 +168,35 @@ func (config *Config) Validate() error {
 	}
 	if config.MaxConcurrency != 1 {
 		return errors.New("max_concurrency must be 1 in the current version")
+	}
+	if strings.TrimSpace(config.OpenCodePath) == "" {
+		return errors.New("opencode_path must not be empty")
+	}
+	if filepath.IsAbs(config.OpenCodePath) {
+		extension := strings.ToLower(filepath.Ext(config.OpenCodePath))
+		if extension == ".bat" || extension == ".cmd" || extension == ".ps1" {
+			return errors.New("opencode_path must not be a script launcher")
+		}
+	}
+	if config.RunTimeoutSeconds < 5 || config.RunTimeoutSeconds > 86400 {
+		return errors.New("run_timeout_seconds must be between 5 and 86400")
+	}
+	for index, modelName := range config.SupportedModels {
+		if strings.TrimSpace(modelName) == "" {
+			return fmt.Errorf("supported_models[%d] must not be empty", index)
+		}
+	}
+	if strings.TrimSpace(config.DefaultModel) != "" && len(config.SupportedModels) > 0 {
+		defaultModelDeclared := false
+		for _, modelName := range config.SupportedModels {
+			if modelName == config.DefaultModel {
+				defaultModelDeclared = true
+				break
+			}
+		}
+		if !defaultModelDeclared {
+			return errors.New("default_model must be listed in supported_models")
+		}
 	}
 	// 凭据与状态目录不能被 Agent 可写的项目目录覆盖。
 	for _, rootPath := range config.AllowedRoots {

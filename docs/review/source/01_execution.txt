@@ -1,0 +1,5143 @@
+MODULE: 01_execution.txt
+========================================================================
+文件路径：internal/execution/service.go
+========================================================================
+// Package execution 鐨勬湇鍔″眰锛氶鍙栥€佺画绉熴€侀噴鏀俱€佸畬鎴愩€佸け璐ャ€佸洖鏀躲€?//
+// 鎵€鏈夎法琛ㄧ殑鐘舵€佸彉鏇撮兘鍦ㄥ崟浜嬪姟鍐呭畬鎴愶紝浜嬪姟鍐呭彧浣跨敤 tx銆?package execution
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+// Publisher 鏄簨浠跺彂甯冪殑绐勬帴鍙ｃ€?//
+// 瀹氫箟鎴愭帴鍙ｈ€屼笉鏄洿鎺ヤ緷璧?event 鍖咃紝鏄负浜嗚鏈寘鍙崟娴?// 锛堟祴璇曢噷浼犱竴涓褰曡皟鐢ㄧ殑鍋囧疄鐜帮級銆?type Publisher interface {
+	Publish(eventType string, data any)
+}
+
+// Config 鏄湇鍔¤繍琛屽弬鏁般€?type Config struct {
+	// LeaseSeconds 鏄绾︽椂闀裤€傚績璺抽棿闅斿繀椤绘樉钁楀皬浜庡畠銆?	LeaseSeconds int
+	// ArtifactsDir 鏄?Hub 绠＄悊 Artifact 鏂囦欢鐨勬牴鐩綍锛屽繀椤荤敱閰嶇疆鍐冲畾銆?	// 涓虹┖鏃?Artifact 涓婁紶/涓嬭浇鎺ュ彛杩斿洖 service_unavailable銆?	ArtifactsDir string
+}
+
+// Service 鎻愪緵 execution 鐨勯鍩熸搷浣溿€?type Service struct {
+	db        *sql.DB
+	store     *Store
+	config    Config
+	publisher Publisher
+	now       func() time.Time
+
+	// 瀹℃壒闀胯疆璇㈢殑杩涚▼鍐呭敜閱掓満鍒躲€傛寜 approval_id 鍒嗙粍锛?	// 涓庡叏灞€ event.Bus 瑙ｈ€︼細Bus 鍦ㄧ紦鍐叉弧鏃朵細涓簨浠讹紝涓嶈兘浣滀负
+	// 銆屽鎵圭粨璁轰笉涓€嶇殑鍞竴渚濊禆锛涜繖閲屽彧璐熻矗鍞ら啋锛屾渶缁堣繕鏄搴撶‘璁ゃ€?	approvalWaitersMu sync.Mutex
+	approvalWaiters   map[string]map[chan struct{}]struct{}
+}
+
+// NewService 鍒涘缓鏈嶅姟銆?func NewService(db *sql.DB, config Config, publisher Publisher) *Service {
+	if config.LeaseSeconds <= 0 {
+		config.LeaseSeconds = 300
+	}
+	if config.ArtifactsDir != "" {
+		// 鍚姩鏃跺浐鍖栫粷瀵硅矾寰勶紝閬垮厤杩愯涓?CWD 鍙樺寲瀵艰嚧鍚屼竴閰嶇疆鎸囧悜涓嶅悓鐩綍銆?		if absolutePath, err := filepath.Abs(config.ArtifactsDir); err == nil {
+			config.ArtifactsDir = filepath.Clean(absolutePath)
+		}
+	}
+	if publisher == nil {
+		publisher = noopPublisher{}
+	}
+	return &Service{
+		db:        db,
+		store:     NewStore(db),
+		config:    config,
+		publisher: publisher,
+		now:       time.Now,
+
+		approvalWaiters: make(map[string]map[chan struct{}]struct{}),
+	}
+}
+
+// noopPublisher 鍏佽涓嶅叧蹇冧腑闂翠簨浠剁殑璋冪敤鏂癸紙濡傛祴璇曪級鐪佺暐 publisher銆?type noopPublisher struct{}
+
+func (noopPublisher) Publish(string, any) {}
+
+// ClaimResult 鏄鍙栨垚鍔熺殑缁撴灉銆?type ClaimResult struct {
+	TaskID      string
+	ExecutionID string
+	AttemptNo   int
+	// ClaimToken 鏄槑鏂囷紝鍙湪姝ゅ杩斿洖涓€娆★紱鏁版嵁搴撳彧瀛樺搱甯?	ClaimToken     string
+	LeaseExpiresAt time.Time
+	Model          string
+
+	// 鎵ц鎵€闇€鐨勯」鐩?浠诲姟淇℃伅锛屽彧杩斿洖缁欏疄闄呴鍙栧埌璇ヤ换鍔＄殑 Worker銆?	TaskTitle       string
+	TaskDescription string
+	ApprovalMode    string
+	ReviewNote      string
+	ProjectID       string
+	ProjectName     string
+	RootPath        string
+	TestCommand     string
+	DefaultBranch   string
+}
+
+// Claim 棰嗗彇涓€涓换鍔″苟鍒涘缓鎵ц杞銆?//
+// 娴佺▼锛堝崟浜嬪姟锛岃 docs/architecture.md 5.1锛夛細
+//  1. 浜嬪姟澶栬 Agent 鑳藉姏锛堣鎿嶄綔涓嶅繀鍗犵敤鍐欓攣锛?//  2. 鎸夋ā鍨嬭兘鍔涚瓫閫夊€欓€変换鍔?//  3. 浜嬪姟鍐咃細鏉′欢 UPDATE 鍗犱綅 鈫?INSERT execution 鈫?鍐?claimed 姝ラ 鈫?鏇存柊 agent 鎸囬拡
+//  4. Commit 鍚庡彂甯冧簨浠?//
+// 杩斿洖 ErrNoTaskAvailable 琛ㄧず褰撳墠鏃犲彲棰嗗彇浠诲姟锛堜笉鏄敊璇級銆?func (service *Service) Claim(ctx context.Context, agentID string, supportedModels []string) (*ClaimResult, error) {
+	now := service.now().UTC()
+
+	candidate, err := service.findClaimCandidate(ctx, supportedModels)
+	if err != nil {
+		return nil, err
+	}
+	if candidate == nil {
+		return nil, domain.ErrNoTaskAvailable
+	}
+
+	executionID := domain.NewID()
+	claimToken, err := generateClaimToken()
+	if err != nil {
+		return nil, err
+	}
+	claimTokenHash := hashClaimToken(claimToken)
+	leaseExpiresAt := now.Add(time.Duration(service.config.LeaseSeconds) * time.Second)
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin claim transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// 1) 鏉′欢鍗犱綅銆?	//
+	// 鍏抽敭锛氬繀椤荤敤 RETURNING 鍙栧洖銆屾湰娆￠€掑鍚庛€嶇殑鐪熷疄 attempt_count锛?	// 涓嶈兘鐢ㄤ簨鍔″ findClaimCandidate 璇诲埌鐨勬棫鍊笺€?	//
+	// 鍘熷洜锛氫袱涓?Worker 鍙兘閮借鍒?attempt_count=0锛屽悇鑷畻鍑虹殑 attemptNo 閮芥槸 1锛?	// 鑻ュ墠涓€涓瀹屽張閲婃斁銆佸悗涓€涓啀棰嗭紝灏变細鐢ㄥ悓涓€涓?attempt_no 鎻掑叆涓ゆ锛?	// 鎾炰笂 ux_task_executions_attempt 鍞竴绱㈠紩銆?	//
+	// project 鐘舵€佺殑 EXISTS 鏄€岄鍙栨巿鏉冦€嶇殑鏈€缁堝垽瀹氾細
+	// findClaimCandidate 鏄簨鍔″璇诲彇锛屽€欓€夐€夊嚭鍚庨」鐩彲鑳借褰掓。锛圱OCTOU锛夈€?	// 杩欓噷涓庣姸鎬佸崰浣嶅湪鍚屼竴鏉?UPDATE 閲屾鏌ワ紝褰掓。浜嬪姟涓€鏃︽彁浜わ紝
+	// 鏈簨鍔″繀鐒剁湅鍒?archived 骞惰繑鍥?0 琛屸€斺€斾笉浼氬嚭鐜般€屽厛璇?active 鍐嶉鍙栥€嶇殑绐楀彛銆?	var incrementedAttempt int
+	var assignedStatus string
+	err = tx.QueryRowContext(ctx, `
+		UPDATE tasks
+		   SET status = 'claimed',
+		       agent_id = ?,
+		       current_execution_id = ?,
+		       attempt_count = attempt_count + 1,
+		       claimed_at = ?,
+		       updated_at = ?
+		 WHERE id = ?
+		   AND status = 'pending'
+		   AND cancel_requested = 0
+		   AND EXISTS (
+		       SELECT 1
+		         FROM projects
+		        WHERE projects.id = tasks.project_id
+		          AND projects.status = 'active'
+		   )
+		RETURNING attempt_count, status`,
+		agentID, executionID,
+		domain.FormatTime(now), domain.FormatTime(now), candidate.TaskID,
+	).Scan(&incrementedAttempt, &assignedStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 绔炰簤澶辫触锛堝埆鐨?Worker 鎶㈠厛锛夋垨浠诲姟鍒氳鍙栨秷銆?		// 鍥炴粴骞跺憡璇夎皟鐢ㄦ柟銆岃繖杞病棰嗗埌銆嶏紝鐢卞畠鍐冲畾鏄惁閲嶈瘯銆?		return nil, domain.ErrNoTaskAvailable
+	}
+	if err != nil {
+		return nil, fmt.Errorf("claim task %s: %w", candidate.TaskID, err)
+	}
+	if assignedStatus != string(task.StatusClaimed) {
+		return nil, fmt.Errorf("claim task %s: expected claimed status, got %s",
+			candidate.TaskID, assignedStatus)
+	}
+
+	attemptNo := incrementedAttempt
+
+	// 2) 鍒涘缓鎵ц杞銆傛槑鏂?token 涓嶈惤搴撱€?	if err := service.store.Insert(ctx, tx, Record{
+		ID:             executionID,
+		TaskID:         candidate.TaskID,
+		AttemptNo:      attemptNo,
+		AgentID:        agentID,
+		Status:         StatusActive,
+		Outcome:        OutcomeNone,
+		ClaimTokenHash: claimTokenHash,
+		Model:          candidate.Model,
+		LeaseExpiresAt: leaseExpiresAt,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		return nil, err
+	}
+
+	// 3) 绗?0 姝ュ浐瀹氫负 claimed锛岀敱 Hub 鍐欙紱Worker 浠?1 寮€濮?	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO task_steps (id, task_id, execution_id, step_index, step_name, status, started_at)
+		VALUES (?, ?, ?, 0, 'claimed', 'completed', ?)`,
+		domain.NewID(), candidate.TaskID, executionID, domain.FormatTime(now)); err != nil {
+		return nil, fmt.Errorf("insert claimed step: %w", err)
+	}
+
+	// 4) 鏇存柊 Agent 鐨勫睍绀虹敤鎸囬拡
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agents
+		   SET status = 'busy',
+		       current_task_id = ?,
+		       current_execution_id = ?,
+		       last_seen = ?,
+		       updated_at = ?
+		 WHERE id = ?`,
+		candidate.TaskID, executionID,
+		domain.FormatTime(now), domain.FormatTime(now), agentID); err != nil {
+		return nil, fmt.Errorf("update agent pointer: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit claim: %w", err)
+	}
+
+	// 浜嬩欢蹇呴』鍦?Commit 涔嬪悗鍙戝竷锛?	// 鑻ュ湪浜嬪姟鍐呭彂甯冿紝鍥炴粴鏃惰闃呰€呭凡鏀跺埌涓嶅瓨鍦ㄧ殑浜嬩欢锛?	// 涓?WebSocket 蹇収涓€鑷存€т緷璧栥€宻eq 鍒嗛厤 鉄?鏁版嵁宸插彲瑙併€嶃€?	service.publisher.Publish("task.claimed", map[string]any{
+		"task_id":      candidate.TaskID,
+		"execution_id": executionID,
+		"attempt_no":   attemptNo,
+	})
+	service.publisher.Publish("task.execution.started", map[string]any{
+		"task_id":      candidate.TaskID,
+		"execution_id": executionID,
+	})
+
+	return &ClaimResult{
+		TaskID:          candidate.TaskID,
+		ExecutionID:     executionID,
+		AttemptNo:       attemptNo,
+		ClaimToken:      claimToken,
+		LeaseExpiresAt:  leaseExpiresAt,
+		Model:           candidate.Model,
+		TaskTitle:       candidate.TaskTitle,
+		TaskDescription: candidate.TaskDescription,
+		ApprovalMode:    candidate.ApprovalMode,
+		ReviewNote:      candidate.ReviewNote,
+		ProjectID:       candidate.ProjectID,
+		ProjectName:     candidate.ProjectName,
+		RootPath:        candidate.RootPath,
+		TestCommand:     candidate.TestCommand,
+		DefaultBranch:   candidate.DefaultBranch,
+	}, nil
+}
+
+// claimCandidate 鏄鍙栧€欓€夈€?type claimCandidate struct {
+	TaskID          string
+	Model           string
+	AttemptCount    int
+	MaxAttempts     int
+	TaskTitle       string
+	TaskDescription string
+	ApprovalMode    string
+	ReviewNote      string
+	ProjectID       string
+	ProjectName     string
+	RootPath        string
+	TestCommand     string
+	DefaultBranch   string
+}
+
+// findClaimCandidate 鎸変紭鍏堢骇涓庢ā鍨嬭兘鍔涢€夊嚭鍙鍙栫殑浠诲姟銆?//
+// 鍏抽敭璁捐锛氬厛鎸夋ā鍨嬭兘鍔涗笌椤圭洰鐘舵€佽繃婊わ紝鑰屼笉鏄€屽厛棰嗗啀鍥炴粴銆嶃€?// 鍚庤€呬細瀵艰嚧銆屽洖婊氬悗鍙堟敼鍚屼竴琛屻€嶇殑鐭涚浘锛堣 docs/architecture.md 5.1锛夈€?//
+// 椤圭洰鐘舵€佸湪杩欓噷杩囨护鏄负浜嗐€岄€夊鍊欓€夈€嶏紱鐪熸鐨勬巿鏉冨垽瀹氬湪 Claim 鐨勪簨鍔″唴
+// 鐢ㄥ悓涓€鏉?EXISTS 鍐嶆煡涓€娆°€備袱灞傜己涓€涓嶅彲锛?//   - 鍙煡杩欓噷锛氬€欓€変汉閫夊嚭鏉ュ悗銆佷簨鍔″紑濮嬪墠椤圭洰鍙兘琚綊妗ｏ紙TOCTOU锛?//   - 鍙煡浜嬪姟鍐咃細浼氳宸插綊妗ｉ」鐩殑楂樹紭鍏堢骇浠诲姟鍙嶅琚€変腑銆佹瘡娆￠鍙栧け璐?func (service *Service) findClaimCandidate(ctx context.Context, supportedModels []string) (*claimCandidate, error) {
+	unrestricted := len(supportedModels) == 0
+
+	query := `
+		SELECT t.id, t.model, t.attempt_count, t.max_attempts,
+		       t.title, t.description, t.approval_mode, t.review_note,
+		       t.project_id, p.name, p.root_path, p.test_command, p.default_branch
+		  FROM tasks AS t
+		  JOIN projects AS p ON p.id = t.project_id
+		 WHERE t.status = 'pending'
+		   AND t.cancel_requested = 0
+		   AND p.status = 'active'`
+	args := make([]any, 0, len(supportedModels)+1)
+
+	if !unrestricted {
+		// 鍏佽銆屾湭鎸囧畾妯″瀷銆嶇殑浠诲姟锛堢敤 Worker 榛樿锛?		placeholders := make([]string, 0, len(supportedModels))
+		for _, model := range supportedModels {
+			placeholders = append(placeholders, "?")
+			args = append(args, model)
+		}
+		query += fmt.Sprintf(` AND (t.model = '' OR t.model IN (%s))`,
+			joinStrings(placeholders, ", "))
+	}
+
+	query += ` ORDER BY t.priority DESC, t.created_at ASC, t.id ASC LIMIT 1`
+
+	row := service.db.QueryRowContext(ctx, query, args...)
+
+	var candidate claimCandidate
+	err := row.Scan(
+		&candidate.TaskID, &candidate.Model, &candidate.AttemptCount, &candidate.MaxAttempts,
+		&candidate.TaskTitle, &candidate.TaskDescription, &candidate.ApprovalMode,
+		&candidate.ReviewNote, &candidate.ProjectID, &candidate.ProjectName,
+		&candidate.RootPath, &candidate.TestCommand, &candidate.DefaultBranch,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find claim candidate: %w", err)
+	}
+	return &candidate, nil
+}
+
+// MarkRunning 鎶婁换鍔′粠 claimed 鎺ㄨ繘鍒?running銆?func (service *Service) MarkRunning(
+	ctx context.Context, taskID, executionID, claimTokenHash string,
+) error {
+	return service.markRunningWith(ctx, executionID, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		if _, err := service.store.VerifyClaimToken(
+			ctx, tx, taskID, executionID, claimTokenHash, now); err != nil {
+			return "", err
+		}
+		return taskID, nil
+	})
+}
+
+// markRunningWith 鍦ㄥ崟浜嬪姟鍐呭畬鎴愬綊灞炴牎楠屼笌 claimed 鈫?running銆?// verify 杩斿洖鎵ц杞鎵€灞炵殑 task_id锛岃皟鐢ㄦ柟涓嶈兘鑷姤銆?func (service *Service) markRunningWith(
+	ctx context.Context, executionID string, verify executionVerifier,
+) error {
+	now := service.now().UTC()
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return fmt.Errorf("begin mark-running transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	taskID, err := verify(ctx, tx, now)
+	if err != nil {
+		return err
+	}
+
+	from, err := currentTaskStatus(ctx, tx, taskID)
+	if err != nil {
+		return err
+	}
+	if err := task.ValidateTransition(from, task.StatusRunning); err != nil {
+		return err
+	}
+
+	if err := service.store.MarkStarted(ctx, tx, executionID, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = 'running',
+		       started_at = COALESCE(started_at, ?),
+		       updated_at = ?
+		 WHERE id = ?`, domain.FormatTime(now), domain.FormatTime(now), taskID); err != nil {
+		return fmt.Errorf("mark task running: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit mark-running: %w", err)
+	}
+
+	service.publisher.Publish("task.updated", map[string]any{
+		"task_id": taskID, "execution_id": executionID, "status": "running",
+	})
+	return nil
+}
+
+// RenewLease 缁銆?//
+// 鏍￠獙锛歟xecution 浠?active + claim token 鍖归厤 + 绉熺害鏈繃鏈熴€?// 浠讳竴澶辫触杩斿洖瀵瑰簲棰嗗煙閿欒锛宑aller锛圵orker锛夋嵁姝ゅ垽瀹?LOST 骞舵潃瀛愯繘绋嬫爲锛屼笉鍐嶈仈绯?Hub銆?func (service *Service) RenewLease(
+	ctx context.Context, executionID, claimTokenHash string,
+) (time.Time, error) {
+	return service.renewLeaseWith(ctx, executionID, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		return claimTokenHash, nil
+	})
+}
+
+// renewLeaseWith 鍦ㄥ崟浜嬪姟鍐呭畬鎴愬綊灞炴牎楠屼笌缁銆?// verify 杩斿洖瀛樺偍鐨?claim token 鍝堝笇锛岃皟鐢ㄦ柟涓嶈兘鑷鎸囧畾姣斿瀵硅薄銆?func (service *Service) renewLeaseWith(
+	ctx context.Context, executionID string, verify executionVerifier,
+) (time.Time, error) {
+	now := service.now().UTC()
+	newExpiry := now.Add(time.Duration(service.config.LeaseSeconds) * time.Second)
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("begin renew transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	claimTokenHash, err := verify(ctx, tx, now)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := service.store.Renew(ctx, tx, executionID, claimTokenHash, newExpiry, now); err != nil {
+		return time.Time{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return time.Time{}, fmt.Errorf("commit renew: %w", err)
+	}
+	return newExpiry, nil
+}
+
+// ---------------------------------------------------------------------------
+// 缁撴潫璺緞锛氬叏閮ㄨ蛋 endExecution锛屼繚璇佷笉鍙樺紡
+// ---------------------------------------------------------------------------
+
+// endExecutionOutcome 鎻忚堪涓€娆＄粨鏉熷姩浣滅殑瀹屾暣鍚庢灉銆?type endExecutionOutcome struct {
+	// TaskStatus 鏄换鍔＄殑鐩爣鐘舵€?	TaskStatus task.Status
+	// ExecutionOutcome 鏄杞殑缁撴灉
+	ExecutionOutcome Outcome
+	// ErrorCode 鍐欏叆 tasks.error_code
+	ErrorCode string
+	// ErrorMessage 鍐欏叆 tasks.error_message
+	ErrorMessage string
+	// FinalizeTask 涓?true 鏃跺啓 finished_at 骞舵竻闄?agent 鎸囬拡
+	FinalizeTask bool
+	// Reason 鍐欏叆 execution.end_reason
+	Reason string
+}
+
+// ReleaseExecution 缁撴潫褰撳墠杞骞惰浠诲姟鍥炲埌 pending銆?//
+// 鏀寔 claimed / running / waiting_approval銆傚彇娑堜紭鍏堛€?func (service *Service) ReleaseExecution(
+	ctx context.Context, taskID, executionID, claimTokenHash, reason string,
+) error {
+	return service.endExecution(ctx, taskID, executionID, claimTokenHash,
+		releaseExecutionDecision(reason))
+}
+
+// releaseExecutionDecision 鏄?Release 鐨勯鍩熷喅绛栵細鍙栨秷浼樺厛锛屽惁鍒欏洖 pending銆?func releaseExecutionDecision(reason string) func(
+	current task.Status, cancelRequested bool, attemptCount, maxAttempts int,
+) endExecutionOutcome {
+	return func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome {
+		if cancelRequested {
+			return endExecutionOutcome{
+				TaskStatus:       task.StatusCancelled,
+				ExecutionOutcome: OutcomeCancelled,
+				ErrorCode:        "",
+				FinalizeTask:     true,
+				Reason:           "cancelled_on_release",
+			}
+		}
+		return endExecutionOutcome{
+			TaskStatus:       task.StatusPending,
+			ExecutionOutcome: OutcomeAbandoned,
+			FinalizeTask:     false,
+			Reason:           reason,
+		}
+	}
+}
+
+// CompleteExecution 鎶婃墽琛岃疆娆℃甯哥粨鏉熷苟璁╀换鍔¤繘鍏?review銆?//
+// 娉ㄦ剰锛氳繘 review 鏃?execution 缁撴潫銆佺绾﹀け鏁堬紝浣?tasks.finished_at 涓嶅啓
+// 锛堥獙鏀跺墠涓嶇畻瀹屾垚锛夈€?func (service *Service) CompleteExecution(
+	ctx context.Context, taskID, executionID, claimTokenHash, resultSummary string,
+) error {
+	return service.endExecutionWithSummary(
+		ctx, taskID, executionID, claimTokenHash, resultSummary,
+		completeExecutionDecision)
+}
+
+// completeExecutionDecision 鏄?Complete 鐨勯鍩熷喅绛栵細鍙栨秷浼樺厛锛屽惁鍒欒繘 review銆?func completeExecutionDecision(
+	current task.Status, cancelRequested bool, attemptCount, maxAttempts int,
+) endExecutionOutcome {
+	if cancelRequested {
+		return endExecutionOutcome{
+			TaskStatus:       task.StatusCancelled,
+			ExecutionOutcome: OutcomeCancelled,
+			FinalizeTask:     true,
+			Reason:           "cancelled_before_complete",
+		}
+	}
+	return endExecutionOutcome{
+		TaskStatus:       task.StatusReview,
+		ExecutionOutcome: OutcomeReview,
+		FinalizeTask:     false,
+		Reason:           "completed",
+	}
+}
+
+// FailExecution 缁撴潫杞骞惰浠诲姟澶辫触銆?func (service *Service) FailExecution(
+	ctx context.Context, taskID, executionID, claimTokenHash, errorCode, errorMessage string,
+) error {
+	return service.endExecutionWithSummary(
+		ctx, taskID, executionID, claimTokenHash, "",
+		failExecutionDecision(errorCode, errorMessage))
+}
+
+// failExecutionDecision 鏄?Fail 鐨勯鍩熷喅绛栵細鍙栨秷浼樺厛锛屽惁鍒欎换鍔″け璐ャ€?func failExecutionDecision(errorCode, errorMessage string) func(
+	current task.Status, cancelRequested bool, attemptCount, maxAttempts int,
+) endExecutionOutcome {
+	return func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome {
+		if cancelRequested {
+			return endExecutionOutcome{
+				TaskStatus:       task.StatusCancelled,
+				ExecutionOutcome: OutcomeCancelled,
+				FinalizeTask:     true,
+				Reason:           "cancelled_before_fail",
+			}
+		}
+		return endExecutionOutcome{
+			TaskStatus:       task.StatusFailed,
+			ExecutionOutcome: OutcomeFailed,
+			ErrorCode:        errorCode,
+			ErrorMessage:     errorMessage,
+			FinalizeTask:     true,
+			Reason:           "failed",
+		}
+	}
+}
+
+// endExecution 鏄粨鏉熻矾寰勭殑鍏叡瀹炵幇锛堜笉鍚?result_summary 鍙樻洿锛夈€?func (service *Service) endExecution(
+	ctx context.Context, taskID, executionID, claimTokenHash string,
+	decide func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome,
+) error {
+	return service.endExecutionWithSummary(ctx, taskID, executionID, claimTokenHash, "", decide)
+}
+
+// endExecutionWithSummary 鍦ㄥ崟浜嬪姟鍐呭畬鎴愶細
+//
+//	鏍￠獙 claim token 鈫?鏍￠獙鐘舵€佹満 鈫?缁撴潫 execution 鈫?鏇存柊浠诲姟 鈫?鍙栨秷 pending 瀹℃壒
+//
+// 杩欏洓姝ュ繀椤诲師瀛愶紝鍚﹀垯浼氱暀涓嬨€宔xecution 宸茬粨鏉熶絾瀹℃壒杩樻寕鐫€銆嶇殑鍍靛案鐘舵€併€?func (service *Service) endExecutionWithSummary(
+	ctx context.Context, taskID, executionID, claimTokenHash, resultSummary string,
+	decide func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome,
+) error {
+	return service.endExecutionWithVerifier(ctx, executionID, resultSummary, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		if _, err := service.store.VerifyClaimToken(
+			ctx, tx, taskID, executionID, claimTokenHash, now); err != nil {
+			return "", err
+		}
+		return taskID, nil
+	}, decide)
+}
+
+// endExecutionWithVerifier 涓?endExecutionWithSummary 鐩稿悓锛屼絾褰掑睘鏍￠獙鐢辫皟鐢ㄦ柟鎻愪緵銆?// verify 蹇呴』杩斿洖鎵ц杞鎵€灞炵殑 task_id锛堟潵鑷暟鎹簱锛屼笉鎺ュ彈瀹㈡埛绔嚜鎶ワ級銆?func (service *Service) endExecutionWithVerifier(
+	ctx context.Context, executionID, resultSummary string,
+	verify executionVerifier,
+	decide func(current task.Status, cancelRequested bool, attemptCount, maxAttempts int) endExecutionOutcome,
+) error {
+	now := service.now().UTC()
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return fmt.Errorf("begin end-execution transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// 1) 褰掑睘鏍￠獙锛堝惈 worker / tell / 绉熺害锛岀敱 verify 鍐冲畾锛夈€?	taskID, err := verify(ctx, tx, now)
+	if err != nil {
+		return err
+	}
+
+	// 2) 璇诲綋鍓嶄换鍔＄姸鎬?	var currentStatus string
+	var cancelRequested int
+	var attemptCount, maxAttempts int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT status, cancel_requested, attempt_count, max_attempts
+		  FROM tasks WHERE id = ?`, taskID,
+	).Scan(&currentStatus, &cancelRequested, &attemptCount, &maxAttempts); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: task %s", domain.ErrNotFound, taskID)
+		}
+		return fmt.Errorf("load task %s: %w", taskID, err)
+	}
+
+	current := task.Status(currentStatus)
+	outcome := decide(current, cancelRequested == 1, attemptCount, maxAttempts)
+
+	// 3) 鏍￠獙鐘舵€佹満
+	if err := task.ValidateTransition(current, outcome.TaskStatus); err != nil {
+		return err
+	}
+
+	// 4) 缁撴潫 execution
+	if err := service.store.End(ctx, tx, executionID, outcome.ExecutionOutcome, outcome.Reason, now); err != nil {
+		return err
+	}
+
+	// 5) 鍙栨秷璇ヨ疆鎵€鏈?pending 瀹℃壒锛屽苟鍐欏璁★紙涓庣粨鏉?execution 鍚屼簨鍔★級銆?	//    蹇呴』涓庣粨鏉?execution 鍚屼簨鍔★紝鍚﹀垯浼氱暀涓嬪兊灏稿鎵广€?	if err := cancelPendingApprovalsTx(ctx, tx, executionID, "execution ended", now); err != nil {
+		return fmt.Errorf("cancel pending approvals: %w", err)
+	}
+
+	// 5b) 宸插喅绛栨湭纭鏍?unknown锛沀2 fail-closed锛歛pproved 鏈‘璁わ紙鏃犲洖澶嶈瘉鎹級鏃讹紝
+	//     Worker 鑷姤 complete/release/fail 閮戒笉鑳借瘉鏄庡閮ㄦ搷浣滃凡纭锛屽繀椤昏鐩栧師鍘诲悜
+	//     锛坮eview/pending/failed锛夎惤 failed(approval_delivery_unknown)銆?	//     鍙栨秷浼樺厛锛歞ecide 宸插洜 cancel_requested 缁欏嚭 cancelled 鏃朵笉瑕嗙洊鈥斺€旀槑纭殑鐢ㄦ埛鍙栨秷鏄?	//     鏇撮珮浼樺厛绾х殑缁堟鎰忓浘锛屼粛淇濈暀 approved + unknown 璇佹嵁骞舵竻鎸囬拡锛堣 ForceCancel 鍚岃鍒欙級銆?	//     鎺㈡祴涓嶅甫 reply_status=''锛寀nknown 鍚庨噸鎵粛鍛戒腑锛岄伩鍏嶄簩娆＄粨鏉熸椂婕忔锛?	//     reply_status='once' 鍙槸閫佽揪鑷姤銆佷笉瑙ｉ櫎鏈垎鏀紱鍙湁灏嗘潵 Hub 钀藉垪鍙俊宸ュ叿缁撴灉璇佹嵁鍚庢墠鑳芥敹绐勬帰娴嬨€?	if err := markExecutionApprovalsUnknown(ctx, tx, executionID, now); err != nil {
+		return fmt.Errorf("mark unconfirmed approvals on execution end: %w", err)
+	}
+	hasUnconfirmedApproved, err := hasUnconfirmedApprovedApproval(ctx, tx, executionID)
+	if err != nil {
+		return fmt.Errorf("probe unconfirmed approved approvals on execution end: %w", err)
+	}
+	if hasUnconfirmedApproved && outcome.TaskStatus != task.StatusCancelled {
+		if err := task.ValidateTransition(current, task.StatusFailed); err != nil {
+			return err
+		}
+		outcome.TaskStatus = task.StatusFailed
+		outcome.ExecutionOutcome = OutcomeFailed
+		outcome.ErrorCode = "approval_delivery_unknown"
+		outcome.ErrorMessage = "approved approval was not confirmed before execution ended"
+		outcome.FinalizeTask = true
+		outcome.Reason = "approval_delivery_unknown"
+		resultSummary = ""
+		// Execution already ended above in this tx; rewrite outcome/reason in place (no second End).
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_executions
+			   SET outcome = ?, end_reason = ?, updated_at = ?
+			 WHERE id = ?`,
+			string(outcome.ExecutionOutcome), outcome.Reason, domain.FormatTime(now), executionID); err != nil {
+			return fmt.Errorf("rewrite execution outcome on approval fail-closed: %w", err)
+		}
+	}
+
+	// 6) 鏇存柊浠诲姟
+	if err := updateTaskAfterEnd(ctx, tx, taskID, outcome, resultSummary, now); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit end-execution: %w", err)
+	}
+
+	service.publisher.Publish("task.execution.ended", map[string]any{
+		"task_id":      taskID,
+		"execution_id": executionID,
+		"outcome":      string(outcome.ExecutionOutcome),
+	})
+	service.publisher.Publish("task.updated", map[string]any{
+		"task_id": taskID, "status": string(outcome.TaskStatus),
+	})
+	return nil
+}
+
+// updateTaskAfterEnd 鍦ㄤ簨鍔″唴鍐欏叆浠诲姟鐨勬柊鐘舵€佷笌鐩稿叧瀛楁銆?func updateTaskAfterEnd(
+	ctx context.Context, tx *sql.Tx,
+	taskID string, outcome endExecutionOutcome, resultSummary string, now time.Time,
+) error {
+	// 鍥?pending 鏃朵繚鐣?agent 褰掑睘鍘嗗彶锛屼絾娓呯┖褰撳墠鎸囬拡
+	// 鍥?pending 鎴栬惤缁堟€佸け璐ユ椂閮芥竻褰撳墠鎸囬拡锛氱粓鎬佷换鍔′笉寰楃户缁崰鐢?Agent/execution 鎸囬拡銆?	clearAgentPointer := outcome.TaskStatus == task.StatusPending || outcome.FinalizeTask
+
+	var finishedAt any
+	if outcome.FinalizeTask {
+		finishedAt = domain.FormatTime(now)
+	}
+
+	var agentID any
+	var currentExecutionID any
+	if clearAgentPointer {
+		agentID = nil
+		currentExecutionID = nil
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = ?,
+		       result_summary = CASE WHEN ? = '' THEN result_summary ELSE ? END,
+		       error_code = ?,
+		       error_message = ?,
+		       finished_at = COALESCE(?, finished_at),
+		       agent_id = CASE WHEN ? = 1 THEN NULL ELSE agent_id END,
+		       current_execution_id = CASE WHEN ? = 1 THEN NULL ELSE current_execution_id END,
+		       updated_at = ?
+		 WHERE id = ?`,
+		string(outcome.TaskStatus),
+		resultSummary, resultSummary,
+		outcome.ErrorCode, outcome.ErrorMessage,
+		finishedAt,
+		boolToInt(clearAgentPointer), boolToInt(clearAgentPointer),
+		domain.FormatTime(now), taskID)
+	if err != nil {
+		return fmt.Errorf("update task %s after end: %w", taskID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update task rows: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: task %s", domain.ErrNotFound, taskID)
+	}
+
+	// 閲婃斁 Agent 鎸囬拡锛堜粎鍦ㄤ换鍔″洖鍒?pending 鏃讹級
+	if clearAgentPointer {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agents
+			   SET status = 'online',
+			       current_task_id = NULL,
+			       current_execution_id = NULL,
+			       updated_at = ?
+			 WHERE current_task_id = ?`, domain.FormatTime(now), taskID); err != nil {
+			return fmt.Errorf("reset agent pointer: %w", err)
+		}
+	}
+	_ = agentID
+	_ = currentExecutionID
+	return nil
+}
+
+// currentTaskStatus 璇诲彇浠诲姟褰撳墠鐘舵€侊紙浜嬪姟鍐咃級銆?func currentTaskStatus(ctx context.Context, tx *sql.Tx, taskID string) (task.Status, error) {
+	var status string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT status FROM tasks WHERE id = ?`, taskID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: task %s", domain.ErrNotFound, taskID)
+		}
+		return "", fmt.Errorf("load task status %s: %w", taskID, err)
+	}
+	return task.Status(status), nil
+}
+
+func boolToInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func joinStrings(items []string, separator string) string {
+	result := ""
+	for index, item := range items {
+		if index > 0 {
+			result += separator
+		}
+		result += item
+	}
+	return result
+}
+
+========================================================================
+文件路径：internal/execution/worker_execution.go
+========================================================================
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/security"
+)
+
+// executionVerifier 鍦ㄤ簨鍔″唴瀹屾垚褰掑睘鏍￠獙锛屽苟杩斿洖鎵ц杞鎵€灞炵殑 task_id銆?//
+// 杩斿洖鐨?task_id 蹇呴』鏉ヨ嚜鏁版嵁搴擄紙execution.task_id锛夛紝涓嶆帴鍙楀鎴风鑷姤銆?type executionVerifier func(ctx context.Context, tx *sql.Tx, now time.Time) (string, error)
+
+// verifyWorkerExecution 鏄?Worker 鎿嶄綔鐨勭粺涓€鎺堟潈妫€鏌ワ細
+//
+//   - execution 蹇呴』瀛樺湪锛?//   - execution.agent_id 蹇呴』绛変簬璁よ瘉 Worker锛堜笉鑳芥搷浣滃叾浠?Worker 鐨勮疆娆★級锛?//   - plainClaimToken 涓庡瓨鍌ㄥ搱甯屽父閲忔椂闂村尮閰嶏紱
+//   - execution 蹇呴』浠?active锛?//   - 绉熺害涓嶈兘杩囨湡锛堣繃鏈熷悗涓嶈兘闈犵画绉熷娲伙級銆?//
+// 鍏堟牎楠?token 鍐嶆毚闇茬姸鎬佺粏鑺傦細token 涓嶅尮閰嶆椂涓?agent 涓嶅尮閰嶇粺涓€杩斿洖
+// ErrNotLeaseHolder锛屼笉娉勬紡鎵ц杞鏄惁宸茬粨鏉熴€?func (service *Service) verifyWorkerExecution(
+	ctx context.Context, tx *sql.Tx,
+	agentID, executionID, plainClaimToken string, now time.Time,
+) (*Record, error) {
+	record, err := service.store.FindByIDTx(ctx, tx, executionID)
+	if err != nil {
+		return nil, err
+	}
+	if record.AgentID != agentID {
+		// 璺?Worker 璁块棶鎸夈€屼笉瀛樺湪銆嶅鐞嗭紝閬垮厤娉勯湶鍏朵粬 Worker 鐨勬墽琛岃疆娆℃槸鍚﹀瓨鍦ㄣ€?		return nil, fmt.Errorf("%w: execution %s", domain.ErrNotFound, executionID)
+	}
+	if !security.VerifyToken(plainClaimToken, record.ClaimTokenHash) {
+		return nil, fmt.Errorf("%w: execution %s", domain.ErrNotLeaseHolder, executionID)
+	}
+	if record.Status != StatusActive {
+		return nil, fmt.Errorf("%w: execution %s", domain.ErrExecutionEnded, executionID)
+	}
+	if !record.LeaseExpiresAt.After(now) {
+		return nil, fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
+	}
+	return record, nil
+}
+
+// VerifyWorkerExecutionScopeTx 鏄?Worker 鍐欏叆杩囩▼鏁版嵁锛坙ogs/steps/commands锛夌殑
+// 鍞竴鎺堟潈鍏ュ彛锛屽繀椤诲湪璋冪敤鏂规彁渚涚殑 database.WriteTx 鍐呮墽琛屻€?//
+// 涓庡彧璇绘煡璇㈢敤鐨?VerifyExecutionScopeTx 鐨勫尯鍒細鍚庤€呭彧鏍￠獙
+// project 鈫?task 鈫?execution 鐨勫綊灞烇紝涓嶆牎楠?Worker銆丆laim Token銆佺绾︿笌鍙栨秷鐘舵€併€?// 杩欓噷鍦ㄥ畬鎴?Worker 鎺堟潈鍚庯紝鍐嶇敤鏁版嵁搴撴帹瀵煎嚭鐨?project/task 璋冪敤
+// VerifyExecutionScopeTx锛岀‘淇濅袱濂楁牎楠岄拡瀵瑰悓涓€缁?ID锛屼笖涓嶆帴鍙楀鎴风鑷姤銆?//
+// 杩斿洖鐨?scope 鏄悗缁啓鍏ュ敮涓€鍏佽浣跨敤鐨?task_id / execution_id 鏉ユ簮銆?func (service *Service) VerifyWorkerExecutionScopeTx(
+	ctx context.Context, tx *sql.Tx,
+	agentID, executionID, plainClaimToken string,
+) (*ExecutionScope, *Record, error) {
+	if tx == nil {
+		return nil, nil, errors.New("worker execution scope verification requires a transaction")
+	}
+
+	now := service.now().UTC()
+	record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var projectID string
+	var cancelRequested int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT project_id, cancel_requested FROM tasks WHERE id = ?`, record.TaskID).
+		Scan(&projectID, &cancelRequested); err != nil {
+		return nil, nil, fmt.Errorf("load task %s scope: %w", record.TaskID, err)
+	}
+
+	scope, err := service.VerifyExecutionScopeTx(
+		ctx, tx, projectID, record.TaskID, record.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cancelRequested == 1 {
+		return nil, nil, fmt.Errorf("%w: task %s", domain.ErrCancelRequested, record.TaskID)
+	}
+	return scope, record, nil
+}
+
+// WorkerMarkRunning 鎶婅 Worker 鎸佹湁鐨勮疆娆′粠 claimed 鎺ㄨ繘鍒?running銆?func (service *Service) WorkerMarkRunning(
+	ctx context.Context, agentID, executionID, plainClaimToken string,
+) error {
+	return service.markRunningWith(ctx, executionID, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+		if err != nil {
+			return "", err
+		}
+		return record.TaskID, nil
+	})
+}
+
+// WorkerRenewLease 缁璇?Worker 鎸佹湁鐨勮疆娆°€?//
+// 浠诲姟宸茶姹傚彇娑堟椂杩斿洖 ErrCancelRequested锛岃 Worker 鍋滄鎵ц锛?// 涓嶅湪杩欓噷瀹炵幇瀹屾暣鐨勫彇娑堜簨浠舵帹閫併€?func (service *Service) WorkerRenewLease(
+	ctx context.Context, agentID, executionID, plainClaimToken string,
+) (time.Time, error) {
+	return service.renewLeaseWith(ctx, executionID, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+		if err != nil {
+			return "", err
+		}
+
+		var cancelRequested int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT cancel_requested FROM tasks WHERE id = ?`, record.TaskID).
+			Scan(&cancelRequested); err != nil {
+			return "", fmt.Errorf("load task cancellation for %s: %w", record.TaskID, err)
+		}
+		if cancelRequested == 1 {
+			return "", fmt.Errorf("%w: task %s", domain.ErrCancelRequested, record.TaskID)
+		}
+		return record.ClaimTokenHash, nil
+	})
+}
+
+// WorkerCompleteExecution 姝ｅ父缁撴潫璇?Worker 鎸佹湁鐨勮疆娆★紙杩涘叆 review锛夈€?func (service *Service) WorkerCompleteExecution(
+	ctx context.Context, agentID, executionID, plainClaimToken, resultSummary string,
+) error {
+	return service.endExecutionWithVerifier(ctx, executionID, resultSummary, func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+		if err != nil {
+			return "", err
+		}
+		return record.TaskID, nil
+	}, completeExecutionDecision)
+}
+
+// WorkerFailExecution 璁╄ Worker 鎸佹湁鐨勮疆娆″け璐ャ€?func (service *Service) WorkerFailExecution(
+	ctx context.Context, agentID, executionID, plainClaimToken, errorCode, errorMessage string,
+) error {
+	return service.endExecutionWithVerifier(ctx, executionID, "", func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+		if err != nil {
+			return "", err
+		}
+		return record.TaskID, nil
+	}, failExecutionDecision(errorCode, errorMessage))
+}
+
+// WorkerReleaseExecution 涓诲姩閲婃斁璇?Worker 鎸佹湁鐨勮疆娆°€?func (service *Service) WorkerReleaseExecution(
+	ctx context.Context, agentID, executionID, plainClaimToken, reason string,
+) error {
+	return service.endExecutionWithVerifier(ctx, executionID, "", func(
+		ctx context.Context, tx *sql.Tx, now time.Time,
+	) (string, error) {
+		record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+		if err != nil {
+			return "", err
+		}
+		return record.TaskID, nil
+	}, releaseExecutionDecision(reason))
+}
+
+// ---------------------------------------------------------------------------
+// Worker approval endpoints (P2)
+// ---------------------------------------------------------------------------
+
+// ErrApprovalReplyInconsistent 琛ㄧず reply_status 涓庡鎵?status 鐭涚浘銆?var ErrApprovalReplyInconsistent = errors.New("reply status inconsistent with approval status")
+
+// replyConfirmWindow 鏄?reply-confirm 鍏佽鐨勬椂闂寸獥锛堥敋鐐?execution.ended_at + 3600s锛夈€?const replyConfirmWindow = 3600 * time.Second
+
+// verifyExecutionOwnership is History auth: agent match + token hash, no active/lease checks.
+func (service *Service) verifyExecutionOwnership(
+	ctx context.Context, tx *sql.Tx, agentID, executionID, plainClaimToken string,
+) (*Record, error) {
+	record, err := service.store.FindByIDTx(ctx, tx, executionID)
+	if err != nil {
+		return nil, err
+	}
+	if record.AgentID != agentID {
+		return nil, fmt.Errorf("%w: execution %s", domain.ErrNotFound, executionID)
+	}
+	if !security.VerifyToken(plainClaimToken, record.ClaimTokenHash) {
+		return nil, fmt.Errorf("%w: execution %s", domain.ErrNotLeaseHolder, executionID)
+	}
+	return record, nil
+}
+
+// WorkerCreateApproval 楠岃瘉 Worker 鍐欐潈鍚庡鐢?CreateApproval 鍞竴浜嬪姟锛?// 蹇呴』鍦ㄥ悓涓€杩炴帴瀹屾垚锛屽唴閮ㄥ啀寮€浜嬪姟浼氳嚜绛夊緟锛屾晠涓嶈兘鍦ㄥ凡寮€ WriteTx 鍐呭祵濂楄皟鐢ㄣ€?// 瀹炵幇锛氬厛浠ョ煭鍙浜嬪姟鏍￠獙褰掑睘/绉熺害/鍙栨秷锛屽彇 DB 鎺ㄥ project/task锛屽啀璧?CreateApproval銆?func (service *Service) WorkerCreateApproval(
+	ctx context.Context, agentID, executionID, plainClaimToken string, input CreateApprovalInput,
+) (*ApprovalRecord, bool, time.Time, error) {
+	now := service.now().UTC()
+	tx, err := database.ReadTx(ctx, service.db)
+	if err != nil {
+		return nil, false, time.Time{}, fmt.Errorf("begin worker approval ownership read: %w", err)
+	}
+	defer tx.Rollback()
+	record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+	if err != nil {
+		return nil, false, time.Time{}, err
+	}
+	var projectID string
+	var cancelRequested int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT project_id, cancel_requested FROM tasks WHERE id = ?`, record.TaskID).
+		Scan(&projectID, &cancelRequested); err != nil {
+		return nil, false, time.Time{}, fmt.Errorf("load task %s scope: %w", record.TaskID, err)
+	}
+	if cancelRequested == 1 {
+		return nil, false, time.Time{}, fmt.Errorf("%w: task %s", domain.ErrCancelRequested, record.TaskID)
+	}
+	tx.Rollback()
+	recordResult, created, err := service.createApprovalInternal(ctx, projectID, record.TaskID, executionID, input, true)
+	// 杩斿洖鏍￠獙鏃惰鍒扮殑鐪熷疄绉熺害鍒版湡锛堥潪閰嶇疆鎬绘椂闀挎帹绠楋級锛沨andler 涓嶄緷璧栨鍊煎仛瓒呮椂鏀舵暃銆?	return recordResult, created, record.LeaseExpiresAt, err
+}
+
+// WorkerWaitApproval is History read-only long poll; never writes delivered_at.
+func (service *Service) WorkerWaitApproval(
+	ctx context.Context, agentID, executionID, approvalID, plainClaimToken string, timeoutSeconds int,
+) (*ApprovalRecord, error) {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = DefaultApprovalWaitSeconds
+	}
+	if timeoutSeconds > MaxApprovalWaitSeconds {
+		timeoutSeconds = MaxApprovalWaitSeconds
+	}
+	deadline := time.Now().Add(time.Duration(timeoutSeconds) * time.Second)
+
+	for {
+		channel, unsubscribe := service.subscribeApproval(approvalID)
+		record, err := service.readWorkerApprovalForWait(ctx, agentID, executionID, approvalID, plainClaimToken)
+		if err != nil {
+			unsubscribe()
+			return nil, err
+		}
+		if record.Status != "pending" {
+			unsubscribe()
+			return record, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			unsubscribe()
+			return record, nil
+		}
+		waitDuration := approvalWaitFallback
+		if remaining < waitDuration {
+			waitDuration = remaining
+		}
+		timer := time.NewTimer(waitDuration)
+		select {
+		case <-channel:
+			timer.Stop()
+			unsubscribe()
+		case <-timer.C:
+			unsubscribe()
+		case <-ctx.Done():
+			timer.Stop()
+			unsubscribe()
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (service *Service) readWorkerApprovalForWait(
+	ctx context.Context, agentID, executionID, approvalID, plainClaimToken string,
+) (*ApprovalRecord, error) {
+	tx, err := database.ReadTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin worker approval wait read: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := service.verifyExecutionOwnership(ctx, tx, agentID, executionID, plainClaimToken); err != nil {
+		return nil, err
+	}
+	record, err := newApprovalStore(tx).FindInExecution(ctx, executionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	redactApprovalRecord(record)
+	return record, nil
+}
+
+// WorkerReplyConfirm writes reply evidence under History auth.
+// First write wins; approved must be once/unknown, rejected reject/unknown, expired/cancelled reject/unknown, pending 409.
+func (service *Service) WorkerReplyConfirm(
+	ctx context.Context, agentID, executionID, approvalID, plainClaimToken, replyStatus, toolOutcome, errorMessage string, now time.Time,
+) (*ApprovalRecord, error) {
+	if replyStatus != "once" && replyStatus != "reject" && replyStatus != "unknown" {
+		return nil, fmt.Errorf("%w: reply_status must be once, reject or unknown", ErrInvalidApprovalInput)
+	}
+	if toolOutcome != "completed" && toolOutcome != "failed" && toolOutcome != "not_executed" && toolOutcome != "unknown" {
+		return nil, fmt.Errorf("%w: tool_outcome must be completed, failed, not_executed or unknown", ErrInvalidApprovalInput)
+	}
+	// Service clock is authoritative for the confirm window; caller-supplied now is ignored.
+	now = service.now().UTC()
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin worker reply-confirm transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	record, err := service.verifyExecutionOwnership(ctx, tx, agentID, executionID, plainClaimToken)
+	if err != nil {
+		return nil, err
+	}
+	if record.EndedAt != nil && record.Status == StatusEnded {
+		if now.After(record.EndedAt.Add(replyConfirmWindow)) {
+			return nil, fmt.Errorf("%w: execution %s", domain.ErrExecutionEnded, executionID)
+		}
+	}
+	approval, err := newApprovalStore(tx).FindInExecution(ctx, executionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	if approval.ReplyConfirmedAt != nil {
+		redactApprovalRecord(approval)
+		return approval, nil
+	}
+	allowed := false
+	switch approval.Status {
+	case "approved":
+		allowed = replyStatus == "once" || replyStatus == "unknown"
+	case "rejected":
+		allowed = replyStatus == "reject" || replyStatus == "unknown"
+	case "expired", "cancelled":
+		allowed = replyStatus == "reject" || replyStatus == "unknown"
+	case "pending":
+		allowed = false
+	}
+	if !allowed {
+		return nil, fmt.Errorf("%w: status %s with reply_status %s", ErrApprovalReplyInconsistent, approval.Status, replyStatus)
+	}
+	if approval.Status == "rejected" && replyStatus == "reject" && toolOutcome == "completed" {
+		return nil, fmt.Errorf("%w: rejected approval reported tool completed", ErrApprovalReplyInconsistent)
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE task_approvals
+		   SET reply_status = ?, reply_confirmed_at = ?, delivered_at = COALESCE(delivered_at, ?), updated_at = ?
+		 WHERE id = ? AND execution_id = ? AND reply_confirmed_at IS NULL
+		   AND reply_status IN ('', 'unknown')`,
+		replyStatus, domain.FormatTime(now), domain.FormatTime(now), domain.FormatTime(now), approvalID, executionID)
+	if err != nil {
+		return nil, fmt.Errorf("confirm reply for approval %s: %w", approvalID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("confirm reply rows %s: %w", approvalID, err)
+	}
+	if affected == 0 {
+		current, findErr := newApprovalStore(tx).FindInExecution(ctx, executionID, approvalID)
+		if findErr == nil && current.ReplyConfirmedAt != nil {
+			redactApprovalRecord(current)
+			return current, nil
+		}
+		return nil, fmt.Errorf("%w: approval changed concurrently", ErrApprovalAlreadyDecided)
+	}
+	if err := insertAuditEvent(ctx, tx, auditEventInput{
+		Action: "approval.reply_confirmed", Actor: agentID, TargetType: "approval",
+		TargetID: approvalID, TaskID: record.TaskID, ExecutionID: executionID,
+		Details: map[string]any{"reply_status": replyStatus, "tool_outcome": toolOutcome, "error_message": errorMessage, "approval_status": approval.Status},
+	}, now); err != nil {
+		return nil, err
+	}
+	updated, err := newApprovalStore(tx).FindInExecution(ctx, executionID, approvalID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit reply-confirm: %w", err)
+	}
+	redactApprovalRecord(updated)
+	return updated, nil
+}
+
+========================================================================
+文件路径：internal/execution/store.go
+========================================================================
+// Package execution 瀹炵幇鎵ц杞鐨勫瓨鍌ㄤ笌鐘舵€佹祦杞€?//
+// 鑱岃矗锛?//   - 鍒涘缓/缁撴潫 execution
+//   - 绉熺害缁湡涓庤繃鏈熷洖鏀?//   - claim_token 璇箟锛堝彧瀛樺搱甯岋級
+//
+// 涓嶈礋璐ｏ細
+//   - 鍒ゆ柇浠诲姟涓氬姟鎴愯触锛堢敱璋冪敤鏂规牴鎹?Worker 涓婃姤鍐冲畾锛?//   - 鍚姩杩涚▼銆佽鍐欓」鐩枃浠讹紙閭ｆ槸 Worker 鐨勪簨锛?//
+// 浜嬪姟绾緥锛坉ocs/database-design.md 1.1锛夛細
+//   - 鎵€鏈夎法澶氳〃鐨勫啓鎿嶄綔閮藉湪涓€涓簨鍔″唴瀹屾垚
+//   - 浜嬪姟鍐呭彧浣跨敤 tx锛岀粷涓嶆贩鐢?db锛堝惁鍒欒繛鎺ユ睜鑰楀敖浼氭閿侊級
+//   - 浜嬩欢鍙戝竷蹇呴』鍦?Commit 涔嬪悗
+package execution
+
+import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+)
+
+// Status 鏄?execution 鐘舵€併€傚彧鏈変袱涓€笺€?//
+// 娉ㄦ剰锛歵asks.status 鎵嶆湁 8 涓€硷紙鍚?waiting_approval锛夈€?// execution 鍙洖绛斻€岃繖涓€杞槸鍚﹁繕寮€鐫€銆嶃€?type Status string
+
+const (
+	StatusActive Status = "active"
+	StatusEnded  Status = "ended"
+)
+
+// Outcome 鏄杞粨鏉熸椂璁板綍鐨勭粨鏋滐紝绌轰覆琛ㄧず灏氭湭缁撴潫銆?type Outcome string
+
+const (
+	OutcomeNone      Outcome = ""
+	OutcomeReview    Outcome = "review"
+	OutcomeFailed    Outcome = "failed"
+	OutcomeCancelled Outcome = "cancelled"
+	OutcomeAbandoned Outcome = "abandoned"
+)
+
+// Record 鏄?task_executions 鐨勪竴琛屻€?type Record struct {
+	ID             string
+	TaskID         string
+	AttemptNo      int
+	AgentID        string
+	Status         Status
+	Outcome        Outcome
+	ClaimTokenHash string
+	Model          string
+	LeaseExpiresAt time.Time
+	StartedAt      *time.Time
+	HeartbeatAt    *time.Time
+	EndedAt        *time.Time
+	EndReason      string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// IsActive 鍒ゆ柇璇ヨ疆鏄惁浠嶅紑鐫€銆?func (record Record) IsActive() bool { return record.Status == StatusActive }
+
+// Store 灏佽 task_executions 鐨勮鍐欍€?//
+// 鎵€鏈夋柟娉曢兘瑕佹眰璋冪敤鏂规槑纭紶鍏?*sql.Tx 鎴?*sql.DB锛?// 鍐欐搷浣滀紶 tx锛屽彧璇绘煡璇紶 db銆傝繖鏍风鍚嶆湰韬氨闃叉浜嗐€屼簨鍔″唴璇敤 db銆嶃€?type Store struct {
+	db *sql.DB
+}
+
+// NewStore 鍒涘缓瀛樺偍銆?func NewStore(db *sql.DB) *Store { return &Store{db: db} }
+
+const recordColumns = `
+	id, task_id, attempt_no, agent_id, status, outcome,
+	claim_token_hash, model, lease_expires_at,
+	started_at, heartbeat_at, ended_at, end_reason,
+	created_at, updated_at`
+
+// scanRecord 鎶婁竴琛屾壂杩?Record銆?func scanRecord(scanner interface {
+	Scan(dest ...any) error
+}) (Record, error) {
+	var record Record
+	var status, outcome string
+	var leaseExpiresAt, createdAt, updatedAt string
+	var startedAt, heartbeatAt, endedAt sql.NullString
+
+	err := scanner.Scan(
+		&record.ID, &record.TaskID, &record.AttemptNo, &record.AgentID,
+		&status, &outcome, &record.ClaimTokenHash, &record.Model, &leaseExpiresAt,
+		&startedAt, &heartbeatAt, &endedAt, &record.EndReason,
+		&createdAt, &updatedAt,
+	)
+	if err != nil {
+		return Record{}, err
+	}
+
+	record.Status = Status(status)
+	record.Outcome = Outcome(outcome)
+
+	if record.LeaseExpiresAt, err = domain.ParseTime(leaseExpiresAt); err != nil {
+		return Record{}, fmt.Errorf("parse lease_expires_at: %w", err)
+	}
+	if record.CreatedAt, err = domain.ParseTime(createdAt); err != nil {
+		return Record{}, fmt.Errorf("parse created_at: %w", err)
+	}
+	if record.UpdatedAt, err = domain.ParseTime(updatedAt); err != nil {
+		return Record{}, fmt.Errorf("parse updated_at: %w", err)
+	}
+
+	if record.StartedAt, err = nullableTime(startedAt); err != nil {
+		return Record{}, fmt.Errorf("parse started_at: %w", err)
+	}
+	if record.HeartbeatAt, err = nullableTime(heartbeatAt); err != nil {
+		return Record{}, fmt.Errorf("parse heartbeat_at: %w", err)
+	}
+	if record.EndedAt, err = nullableTime(endedAt); err != nil {
+		return Record{}, fmt.Errorf("parse ended_at: %w", err)
+	}
+
+	return record, nil
+}
+
+func nullableTime(value sql.NullString) (*time.Time, error) {
+	if !value.Valid || value.String == "" {
+		return nil, nil
+	}
+	parsed, err := domain.ParseTime(value.String)
+	if err != nil {
+		return nil, err
+	}
+	return &parsed, nil
+}
+
+// FindActiveByTask 杩斿洖璇ヤ换鍔″綋鍓嶆椿璺冪殑 execution銆?//
+// 鐢?db锛堝彧璇伙級锛涘鏋滈渶瑕佷笌鍏朵粬鍐欐搷浣滄斁鍦ㄥ悓涓€浜嬪姟锛岃皟鐢ㄦ柟搴旀敼鐢?// 浜嬪姟鍐呰仈鏌ヨ鑰屼笉鏄鏂规硶銆?func (store *Store) FindActiveByTask(ctx context.Context, taskID string) (*Record, error) {
+	row := store.db.QueryRowContext(ctx, `
+		SELECT `+recordColumns+`
+		  FROM task_executions
+		 WHERE task_id = ? AND status = 'active'`, taskID)
+
+	record, err := scanRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find active execution for task %s: %w", taskID, err)
+	}
+	return &record, nil
+}
+
+// FindByID 鎸変富閿鍙栥€?func (store *Store) FindByID(ctx context.Context, executionID string) (*Record, error) {
+	return store.findByID(ctx, store.db, executionID)
+}
+
+// FindByIDTx 鍦ㄤ簨鍔″唴鎸変富閿鍙栥€?func (store *Store) FindByIDTx(
+	ctx context.Context, tx *sql.Tx, executionID string,
+) (*Record, error) {
+	return store.findByID(ctx, tx, executionID)
+}
+
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (store *Store) findByID(
+	ctx context.Context, queryer rowQueryer, executionID string,
+) (*Record, error) {
+	row := queryer.QueryRowContext(ctx, `
+		SELECT `+recordColumns+` FROM task_executions WHERE id = ?`, executionID)
+
+	record, err := scanRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: execution %s", domain.ErrNotFound, executionID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find execution %s: %w", executionID, err)
+	}
+	return &record, nil
+}
+
+// rowsQueryer 鎶借薄銆屽琛屾煡璇€嶇殑鎵ц鑰咃紝璁╁悓涓€娈垫煡璇㈠彲鐢ㄤ簬 *sql.DB 涓?ReadTx銆?type rowsQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// ListByTask 杩斿洖璇ヤ换鍔＄殑鍏ㄩ儴杞锛屾寜 attempt_no 鍗囧簭锛堝巻鍙查『搴忥級銆?func (store *Store) ListByTask(ctx context.Context, taskID string) ([]Record, error) {
+	return listExecutionsByTask(ctx, store.db, taskID)
+}
+
+// ListByTaskTx 鍦ㄥ彧璇讳簨鍔″唴杩斿洖璇ヤ换鍔＄殑鍏ㄩ儴杞銆?//
+// 浠诲姟璇︽儏闇€瑕併€屼换鍔?+ 鎵ц璁板綍銆嶄竴鑷村揩鐓ф椂浣跨敤锛岄伩鍏嶄袱娆℃煡璇箣闂?// 鍑虹幇鏂扮殑鎵ц杞瀵艰嚧鍝嶅簲鑷浉鐭涚浘銆?func (store *Store) ListByTaskTx(
+	ctx context.Context, tx *sql.Tx, taskID string,
+) ([]Record, error) {
+	return listExecutionsByTask(ctx, tx, taskID)
+}
+
+func listExecutionsByTask(
+	ctx context.Context, queryer rowsQueryer, taskID string,
+) ([]Record, error) {
+	rows, err := queryer.QueryContext(ctx, `
+		SELECT `+recordColumns+`
+		  FROM task_executions
+		 WHERE task_id = ?
+		 ORDER BY attempt_no ASC`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("list executions for task %s: %w", taskID, err)
+	}
+	defer rows.Close()
+
+	records := make([]Record, 0, 4)
+	for rows.Next() {
+		record, err := scanRecord(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan execution row: %w", err)
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate executions: %w", err)
+	}
+	return records, nil
+}
+
+// ListExpired 杩斿洖绉熺害宸茶繃鏈熶笖浠?active 鐨?execution锛屼緵鍥炴敹浠诲姟浣跨敤銆?//
+// 鍙锛岀敤 db銆傚洖鏀舵椂鐨勫疄闄呯姸鎬佸彉鏇寸敱 caller 寮€浜嬪姟瀹屾垚銆?func (store *Store) ListExpired(ctx context.Context, now time.Time, limit int) ([]Record, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT `+recordColumns+`
+		  FROM task_executions
+		 WHERE status = 'active' AND lease_expires_at <= ?
+		 ORDER BY lease_expires_at ASC
+		 LIMIT ?`, domain.FormatTime(now), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list expired executions: %w", err)
+	}
+	defer rows.Close()
+
+	records := make([]Record, 0, limit)
+	for rows.Next() {
+		record, err := scanRecord(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan expired execution: %w", err)
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate expired executions: %w", err)
+	}
+	return records, nil
+}
+
+// ---------------------------------------------------------------------------
+// 浜嬪姟鍐呬娇鐢ㄧ殑鎿嶄綔锛氬叏閮ㄦ帴鏀?tx
+// ---------------------------------------------------------------------------
+
+// Insert 鍦ㄤ簨鍔″唴鍒涘缓涓€鏉?execution銆?//
+// claimTokenHash 鏄?SHA-256(鏄庢枃 claim token)锛屾槑鏂囨案涓嶅叆搴撱€?func (store *Store) Insert(ctx context.Context, tx *sql.Tx, record Record) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO task_executions
+			(id, task_id, attempt_no, agent_id, status, outcome,
+			 claim_token_hash, model, lease_expires_at,
+			 created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		record.ID, record.TaskID, record.AttemptNo, record.AgentID,
+		string(record.Status), string(record.Outcome),
+		record.ClaimTokenHash, record.Model,
+		domain.FormatTime(record.LeaseExpiresAt),
+		domain.FormatTime(record.CreatedAt), domain.FormatTime(record.UpdatedAt),
+	)
+	if err != nil {
+		// 閮ㄥ垎鍞竴绱㈠紩瑙﹀彂璇存槑鏈変唬鐮佽矾寰勬紡浜?EndExecution锛屽睘浜?bug
+		if isUniqueViolation(err) {
+			return fmt.Errorf("%w: task %s attempt %d",
+				domain.ErrDuplicateActiveExecution, record.TaskID, record.AttemptNo)
+		}
+		return fmt.Errorf("insert execution for task %s: %w", record.TaskID, err)
+	}
+	return nil
+}
+
+// End 鍦ㄤ簨鍔″唴缁撴潫涓€涓疆娆°€?//
+// 鏉′欢 status='active'锛氬凡缁撴潫鐨勮疆娆′笉浼氳浜屾缁撴潫锛堝箓绛夛紝杩斿洖 ErrExecutionEnded锛夈€?// 鎵€鏈夌寮€銆屽崰鐢ㄦ墽琛屾潈銆嶇姸鎬佺殑璺緞閮藉繀椤昏皟鐢ㄥ畠銆?func (store *Store) End(
+	ctx context.Context, tx *sql.Tx,
+	executionID string, outcome Outcome, reason string, now time.Time,
+) error {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE task_executions
+		   SET status = 'ended', outcome = ?, ended_at = ?,
+		       end_reason = ?, updated_at = ?
+		 WHERE id = ? AND status = 'active'`,
+		string(outcome), domain.FormatTime(now), reason, domain.FormatTime(now), executionID)
+	if err != nil {
+		return fmt.Errorf("end execution %s: %w", executionID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("end execution rows: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: %s", domain.ErrExecutionEnded, executionID)
+	}
+	return nil
+}
+
+// MarkStarted 鍦ㄤ簨鍔″唴璁板綍璇ヨ疆棣栨杩涘叆 running 鐨勬椂鍒汇€?func (store *Store) MarkStarted(ctx context.Context, tx *sql.Tx, executionID string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE task_executions
+		   SET started_at = COALESCE(started_at, ?),
+		       heartbeat_at = ?,
+		       updated_at = ?
+		 WHERE id = ? AND status = 'active'`,
+		domain.FormatTime(now), domain.FormatTime(now), domain.FormatTime(now), executionID)
+	if err != nil {
+		return fmt.Errorf("mark execution %s started: %w", executionID, err)
+	}
+	return nil
+}
+
+// Renew 鍦ㄤ簨鍔″唴缁銆?//
+// 涓夐」鏍￠獙蹇呴』鍚屾椂鎴愮珛锛屼换涓€涓嶆弧瓒冲嵆鎷掔粷锛?//   - status='active'锛堝凡缁撴潫鐨勮疆娆′笉鑳借澶嶆椿锛?//   - claim_token_hash 鍖归厤锛堥槻姝㈡棫鎸佹湁鑰呯画绉燂級
+//   - lease_expires_at > now锛堝凡杩囨湡灏辨槸杩囨湡锛屼笉鑳介潬缁鎶㈠洖锛?func (store *Store) Renew(
+	ctx context.Context, tx *sql.Tx,
+	executionID, claimTokenHash string, newLeaseExpiry, now time.Time,
+) error {
+	result, err := tx.ExecContext(ctx, `
+		UPDATE task_executions
+		   SET lease_expires_at = ?, heartbeat_at = ?, updated_at = ?
+		 WHERE id = ?
+		   AND status = 'active'
+		   AND claim_token_hash = ?
+		   AND lease_expires_at > ?`,
+		domain.FormatTime(newLeaseExpiry), domain.FormatTime(now), domain.FormatTime(now),
+		executionID, claimTokenHash, domain.FormatTime(now))
+	if err != nil {
+		return fmt.Errorf("renew lease for execution %s: %w", executionID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("renew lease rows: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: %s", domain.ErrLeaseExpired, executionID)
+	}
+	return nil
+}
+
+// VerifyClaimToken 鍦ㄤ簨鍔″唴鏍￠獙銆宼ask_id + execution_id + claim token銆嶄笁鑰呭綊灞炰竴鑷淬€?//
+// 涓変釜鍙傛暟缂轰竴涓嶅彲锛?//   - taskID      锛氳皟鐢ㄦ柟澹扮О瑕佹搷浣滅殑浠诲姟锛堟潵鑷姹傝矾寰勶級
+//   - executionID 锛氳皟鐢ㄦ柟澹扮О鎸佹湁鐨勬墽琛岃疆娆★紙鏉ヨ嚜璇锋眰浣擄級
+//   - claimTokenHash锛氭湰娆￠鍙栨椂绛惧彂鐨勫嚟鎹搱甯?//
+// 涓轰粈涔堝繀椤绘牎楠?taskID锛堝畨鍏ㄥ鏌?P1锛夛細
+//
+// 鑻ュ彧鎸?execution_id 鏌ワ紝鍒欍€宼ask-1 鐨勫悎娉?token銆嶅彲浠ョ粨鏉?task-2 鐨勮疆娆♀€斺€?// 鍥犱负 task-2 涔熸槸 running锛岀姸鎬佹満锛坮unning 鈫?review锛変笉浼氭嫤銆?// 瀹¤宸插疄璇佹婕忔礊锛歚TestAuditCrossTaskSameStatus`銆?//
+// 褰掑睘鏍￠獙蹇呴』鏄?SQL 鏉′欢鐨勪竴閮ㄥ垎锛屼笉鑳藉彧鍦ㄥ簲鐢ㄥ眰姣旇緝锛?// 鍚﹀垯銆岃鍑烘潵鍐嶅垽鏂€嶄細鐣欎笅绔炴€佺獥鍙ｏ紝涓斿鏄撴紡鎺夋煇涓皟鐢ㄧ偣銆?//
+// 閿欒璇箟锛堜弗鏍兼寜姝や紭鍏堢骇锛岀‘淇濅笉娉勬紡淇℃伅锛夛細
+//
+//  1. execution 涓嶅瓨鍦?                    鈫?ErrNotFound
+//  2. claim token 涓嶅尮閰?                   鈫?ErrNotLeaseHolder   鈫?蹇呴』鏈€鍏?//  3. execution 涓嶅睘浜庤 task               鈫?ErrExecutionMismatch
+//  4. execution 宸茬粨鏉?                     鈫?ErrExecutionEnded
+//  5. 绉熺害宸茶繃鏈?                           鈫?ErrLeaseExpired
+//
+// 涓轰粈涔?token 鏍￠獙蹇呴』鎺掑湪褰掑睘涓庣姸鎬佷箣鍓嶏紙瀹夊叏瀹℃煡瑕佹眰锛夛細
+//
+// 鑻ュ厛鏌ュ綊灞炴垨鐘舵€侊紝鎸佹湁銆屼换鎰忎竴涓敊璇?token銆嶇殑鏀诲嚮鑰呭氨鑳藉仛鎺㈡祴锛?//
+//	鐢ㄩ敊 token 璇?execution E1
+//	  鈫?杩斿洖 ErrExecutionMismatch 鈬?寰楃煡 E1 瀛樺湪涓斿睘浜庡埆鐨勪换鍔?//	  鈫?杩斿洖 ErrExecutionEnded    鈬?寰楃煡 E1 瀛樺湪涓斿凡缁撴潫
+//
+// 杩欎袱绉嶄俊鎭兘涓嶈缁欏嚭鍘汇€倀oken 鏄敮涓€鐨勫嚟鎹紝**鍦ㄥ畠琚瘉鏄庢纭箣鍓嶏紝
+// 涓嶈兘閫忛湶浠讳綍鍏充簬璇?execution 鐨勭姸鎬?*銆?//
+// 鍥犳椤哄簭蹇呴』鏄細鍏堣瘉鏄庛€屼綘鐭ラ亾杩欎釜 execution 鐨勫嚟鎹€嶏紝
+// 鍐嶅憡璇?ta銆屽嚟鎹浣嗙洰鏍囦笉瀵广€嶆垨銆屽嚟鎹浣嗗凡杩囨湡銆嶃€?//
+// 娉ㄦ剰锛氶敊璇俊鎭噷鍙甫 id锛岀粷涓嶅甫 token 鎴栧叾鍝堝笇銆?func (store *Store) VerifyClaimToken(
+	ctx context.Context, tx *sql.Tx,
+	taskID, executionID, claimTokenHash string, now time.Time,
+) (*Record, error) {
+	row := tx.QueryRowContext(ctx, `
+		SELECT `+recordColumns+`
+		  FROM task_executions
+		 WHERE id = ?
+		   AND task_id = ?
+		   AND status = 'active'
+		   AND claim_token_hash = ?`,
+		executionID, taskID, claimTokenHash)
+
+	record, err := scanRecord(row)
+	if err == nil {
+		if !record.LeaseExpiresAt.After(now) {
+			return nil, fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
+		}
+		return &record, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("verify claim token for execution %s: %w", executionID, err)
+	}
+
+	// 鏈懡涓細鎺㈡槑鍘熷洜銆傛帰鏄庤繃绋嬫湰韬伒瀹堛€宼oken 浼樺厛銆嶇殑鍒ゅ畾椤哄簭銆?	return nil, store.explainVerifyFailure(ctx, tx, taskID, executionID, claimTokenHash, now)
+}
+
+// explainVerifyFailure 鍦?VerifyClaimToken 鏈懡涓椂鍒ゅ畾鍏蜂綋鍘熷洜銆?//
+// 鍒ゅ畾椤哄簭鏄湰鍑芥暟鐨勫畨鍏ㄦ牳蹇冿細**token 鏈€氳繃鍓嶄笉娉勬紡浠讳綍褰掑睘/鐘舵€佷俊鎭?*銆?//
+// 杩欎釜鍑芥暟鏈韩涔熸槸鍙鐨勶紝涓斿缁堝湪璋冪敤鏂圭殑浜嬪姟鍐呮墽琛岋紝
+// 鍥犳瀹冪湅鍒扮殑鐘舵€佷笌涓绘煡璇竴鑷达紙鏃?TOCTOU 绐楀彛锛夈€?func (store *Store) explainVerifyFailure(
+	ctx context.Context, tx *sql.Tx,
+	taskID, executionID, claimTokenHash string, now time.Time,
+) error {
+	var actualTaskID, status, storedHash, leaseExpiresAt string
+	probeErr := tx.QueryRowContext(ctx, `
+		SELECT task_id, status, claim_token_hash, lease_expires_at
+		  FROM task_executions
+		 WHERE id = ?`, executionID,
+	).Scan(&actualTaskID, &status, &storedHash, &leaseExpiresAt)
+	if errors.Is(probeErr, sql.ErrNoRows) {
+		return fmt.Errorf("%w: execution %s", domain.ErrNotFound, executionID)
+	}
+	if probeErr != nil {
+		return fmt.Errorf("probe execution %s: %w", executionID, probeErr)
+	}
+
+	// 鈹€鈹€ 绗竴姝ワ細鍑嵁銆傚繀椤绘渶鍏堬紝涓旂敤甯搁噺鏃堕棿姣旇緝銆?	//
+	// 鍦ㄦ涔嬪墠缁濅笉杩斿洖 Mismatch / Ended / Expired 涓殑浠讳綍涓€涓紝
+	// 鍚﹀垯閿欒 token 灏辨垚浜嗕竴鎶娿€屾帰閽堛€嶃€?	if !secureCompare(storedHash, claimTokenHash) {
+		return fmt.Errorf("%w: execution %s", domain.ErrNotLeaseHolder, executionID)
+	}
+
+	// 鈹€鈹€ 绗簩姝ワ細褰掑睘銆傚彧鏈?token 宸茶瘉鏄庢纭紝鎵嶅憡鐭ャ€岀洰鏍囦笉瀵广€嶃€?	if actualTaskID != taskID {
+		return fmt.Errorf("%w: execution %s does not belong to task %s",
+			domain.ErrExecutionMismatch, executionID, taskID)
+	}
+
+	if status != string(StatusActive) {
+		return fmt.Errorf("%w: execution %s", domain.ErrExecutionEnded, executionID)
+	}
+
+	// 鈹€鈹€ 绗洓姝ワ細鍒拌繖閲岃鏄庡嚟鎹笌褰掑睘閮芥纭紝鍙墿绉熺害杩囨湡銆?	expiry, parseErr := domain.ParseTime(leaseExpiresAt)
+	if parseErr != nil {
+		return fmt.Errorf("parse lease_expires_at for %s: %w", executionID, parseErr)
+	}
+	if !expiry.After(now) {
+		return fmt.Errorf("%w: execution %s", domain.ErrLeaseExpired, executionID)
+	}
+
+	// 鐞嗚涓婁笉鍙揪锛氫富鏌ヨ涓庝笂杩版潯浠跺畬鍏ㄧ浉鍚屻€?	return fmt.Errorf("%w: execution %s", domain.ErrNotFound, executionID)
+}
+
+// secureCompare 甯搁噺鏃堕棿姣旇緝涓や釜鍑嵁鍝堝笇锛岄伩鍏嶉€氳繃鍝嶅簲鏃堕棿鎺ㄦ柇鍖归厤闀垮害銆?//
+// 涓や釜鍝堝笇閮芥槸 SHA-256 鐨勫崄鍏繘鍒朵覆锛堝浐瀹?64 瀛楃锛夛紝闀垮害涓嶇瓑璇存槑
+// 璋冪敤鏂逛紶鍏ョ殑涓嶆槸鍚堟硶鍝堝笇锛岀洿鎺ュ垽涓嶅尮閰嶃€?func secureCompare(left, right string) bool {
+	leftBytes := []byte(left)
+	rightBytes := []byte(right)
+	if len(leftBytes) != len(rightBytes) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(leftBytes, rightBytes) == 1
+}
+
+========================================================================
+文件路径：internal/execution/token.go
+========================================================================
+package execution
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+)
+
+// ClaimTokenPrefix 璁╁嚟鎹湪鏃ュ織閲屼竴鐪煎彲杈紝涔熶究浜庤劚鏁忚鍒欏尮閰嶃€?const ClaimTokenPrefix = "ct_"
+
+// generateClaimToken 鐢熸垚 claim token 鏄庢枃锛?2 瀛楄妭鐔碉紝base64url 鏃犲～鍏咃級銆?//
+// 鏄庢枃鍙湪 Claim 鍝嶅簲閲岃繑鍥炰竴娆★紝鏁版嵁搴撳彧瀛?SHA-256銆?func generateClaimToken() (string, error) {
+	randomBytes := make([]byte, 32)
+	if _, err := rand.Read(randomBytes); err != nil {
+		return "", fmt.Errorf("read random bytes for claim token: %w", err)
+	}
+	return ClaimTokenPrefix + base64.RawURLEncoding.EncodeToString(randomBytes), nil
+}
+
+// hashClaimToken 璁＄畻 SHA-256 鍗佸叚杩涘埗鎽樿銆?//
+// 杩欎釜鍊兼槸銆屽彲姣旇緝鐨勫嚟鎹€嶏細鐭ラ亾瀹冩棤娉曞弽鎺ㄦ槑鏂囷紝
+// 浣嗘寔鏈夋槑鏂囩殑 Worker 鍙互鐢ㄥ畠鍙備笌 WHERE 鏉′欢鍋氬師瀛愭牎楠屻€?func hashClaimToken(plainToken string) string {
+	digest := sha256.Sum256([]byte(plainToken))
+	return hex.EncodeToString(digest[:])
+}
+
+// HashClaimToken 瀵煎嚭鐗堟湰锛屼緵 HTTP 灞傚湪鏀跺埌涓婃姤鏃惰绠楀搱甯屻€?func HashClaimToken(plainToken string) string {
+	return hashClaimToken(plainToken)
+}
+
+========================================================================
+文件路径：internal/execution/execution_scope.go
+========================================================================
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+)
+
+// ErrExecutionNotFound 琛ㄧず鎵ц杞涓嶅瓨鍦紝鎴栦笉灞炰簬缁欏畾浠诲姟銆?//
+// 涓庛€屼换鍔′笉瀛樺湪銆嶅垎寮€锛屼究浜庤皟鐢ㄦ柟缁欏嚭鍑嗙‘鐨?404 鐮侊紱瀵瑰涓ょ
+// 銆屼笉灞炰簬鐖剁骇銆嶄笌銆屼笉瀛樺湪銆嶄娇鐢ㄥ悓涓€涓爜锛岄伩鍏嶆硠婕忚祫婧愭槸鍚﹀瓨鍦ㄣ€?var ErrExecutionNotFound = errors.New("execution not found")
+
+// ExecutionScope 鏄笁绾у綊灞炴牎楠岄€氳繃鍚庣殑缁撴灉銆?//
+// 涓変釜 ID 閮芥槸缁忚繃鏁版嵁搴撴潯浠堕獙璇佺殑锛堜笉鏄師鏍峰洖鏄?URL锛夛紝
+// 鍚庣画璧勬簮鏌ヨ蹇呴』鐢?ExecutionID 浣滀负鍞竴杩囨护鏉′欢銆?type ExecutionScope struct {
+	ProjectID   string
+	TaskID      string
+	ExecutionID string
+}
+
+// executionScopeStore 鎶婁笁绾ф牎楠岀粦瀹氬埌鍏蜂綋鐨?executor锛堝彧璇讳簨鍔★級銆?//
+// 缁戝畾鍚庢墍鏈夋鏌ュ繀鐒惰蛋鍚屼竴杩炴帴/蹇収锛屼笉瀛樺湪銆屾牎楠岀敤涓€涓繛鎺ャ€佽鏁版嵁鐢ㄥ彟涓€涓€嶃€?type executionScopeStore struct {
+	executor taskQueryer
+}
+
+func newExecutionScopeStore(executor taskQueryer) *executionScopeStore {
+	return &executionScopeStore{executor: executor}
+}
+
+// Verify 渚濇鏍￠獙 project 鈫?task 鈫?execution 鐨勫綊灞炲叧绯汇€?//
+// 椤哄簭鍥哄畾锛屽厛澶辫触鍏堣繑鍥烇細
+//  1. 椤圭洰涓嶅瓨鍦?鈫?domain.ErrNotFound锛圚TTP: project_not_found锛?//  2. 浠诲姟涓嶅瓨鍦ㄦ垨涓嶅睘浜庤椤圭洰 鈫?ErrTaskNotFound锛圚TTP: task_not_found锛?//  3. execution 涓嶅瓨鍦ㄦ垨涓嶅睘浜庤浠诲姟 鈫?ErrExecutionNotFound锛圚TTP: execution_not_found锛?//
+// 浠诲姟妫€鏌ュ悓鏃跺甫 project_id锛宔xecution 妫€鏌ュ悓鏃跺甫 task_id锛?// 褰掑睘绾︽潫鍦?SQL 灞傦紝涓嶄緷璧栬皟鐢ㄦ柟鍦ㄥ唴瀛橀噷姣旇緝銆?func (store *executionScopeStore) Verify(
+	ctx context.Context, projectID, taskID, executionID string,
+) (*ExecutionScope, error) {
+	projectExists, err := store.rowExists(ctx,
+		`SELECT 1 FROM projects WHERE id = ?`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("check project %s: %w", projectID, err)
+	}
+	if !projectExists {
+		return nil, fmt.Errorf("%w: project %s", domain.ErrNotFound, projectID)
+	}
+
+	taskExists, err := store.rowExists(ctx,
+		`SELECT 1 FROM tasks WHERE id = ? AND project_id = ?`, taskID, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("check task %s: %w", taskID, err)
+	}
+	if !taskExists {
+		return nil, fmt.Errorf("%w: task %s", ErrTaskNotFound, taskID)
+	}
+
+	executionExists, err := store.rowExists(ctx,
+		`SELECT 1 FROM task_executions WHERE id = ? AND task_id = ?`, executionID, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("check execution %s: %w", executionID, err)
+	}
+	if !executionExists {
+		return nil, fmt.Errorf("%w: execution %s", ErrExecutionNotFound, executionID)
+	}
+
+	return &ExecutionScope{
+		ProjectID:   projectID,
+		TaskID:      taskID,
+		ExecutionID: executionID,
+	}, nil
+}
+
+func (store *executionScopeStore) rowExists(
+	ctx context.Context, query string, arguments ...any,
+) (bool, error) {
+	var marker int
+	err := store.executor.QueryRowContext(ctx, query, arguments...).Scan(&marker)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// VerifyExecutionScope 鍦ㄧ嫭绔嬬殑鍙浜嬪姟鍐呮牎楠屼笁绾у綊灞炪€?//
+// 閫傚悎鍙渶瑕併€岀‘璁よ繖缁?ID 鍚堟硶銆嶇殑璋冪敤鏂广€傝嫢璋冪敤鏂硅繕闇€瑕佽鍙栬祫婧?// 锛坙ogs/commands/...锛夛紝蹇呴』鏀圭敤 VerifyExecutionScopeTx锛屾妸璧勬簮鏌ヨ
+// 鏀捐繘鍚屼竴涓簨鍔★紝鍚﹀垯褰掑睘鏍￠獙涓庢暟鎹鍙栦笉鍦ㄥ悓涓€蹇収銆?func (service *Service) VerifyExecutionScope(
+	ctx context.Context, projectID, taskID, executionID string,
+) (*ExecutionScope, error) {
+	tx, err := database.ReadTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin execution scope transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	return service.VerifyExecutionScopeTx(ctx, tx, projectID, taskID, executionID)
+}
+
+// VerifyExecutionScopeTx 鍦ㄨ皟鐢ㄦ柟鎻愪緵鐨勫彧璇讳簨鍔″唴鏍￠獙涓夌骇褰掑睘銆?//
+// 绾﹀畾锛歵x 蹇呴』鐢?database.ReadTx 鎵撳紑锛屼笖璋冪敤鏂归殢鍚庣殑璧勬簮鏌ヨ蹇呴』浣跨敤
+// 鍚屼竴涓?tx锛涙湰鏂规硶涓嶆帴鍙?*sql.DB锛岀粨鏋勪笂绂佹缁曡繃浜嬪姟鎷胯繛鎺ユ睜鏌ヨ銆?// tx 鐨勬彁浜?鍥炴粴鐢辫皟鐢ㄦ柟璐熻矗锛堝彧璇诲満鏅洖婊氬嵆鍙級銆?func (service *Service) VerifyExecutionScopeTx(
+	ctx context.Context, tx *sql.Tx, projectID, taskID, executionID string,
+) (*ExecutionScope, error) {
+	if tx == nil {
+		return nil, errors.New("execution scope verification requires a transaction")
+	}
+	return newExecutionScopeStore(tx).Verify(ctx, projectID, taskID, executionID)
+}
+
+========================================================================
+文件路径：internal/execution/reclaim.go
+========================================================================
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+// ReclaimResult 鎻忚堪涓€娆″洖鏀剁殑鍚庢灉銆?type ReclaimResult struct {
+	// Reclaimed 涓?false 琛ㄧず璇ヨ疆宸茶鍒殑璺緞澶勭悊锛屾湰娆℃棤闇€鍔ㄤ綔锛堝箓绛夛級銆?	Reclaimed bool
+	// TaskID 鏄彈褰卞搷鐨勪换鍔°€?	TaskID string
+	// ExecutionID 鏄鍥炴敹鐨勮疆娆°€?	ExecutionID string
+	// TaskStatus 鏄换鍔¤缃垚鐨勬柊鐘舵€併€?	TaskStatus task.Status
+	// ExecutionOutcome 鏄杞殑缁撴灉銆?	ExecutionOutcome Outcome
+}
+
+// ReclaimExpiredExecution 鍥炴敹涓€涓绾﹁繃鏈熺殑鎵ц杞銆?//
+// 鍐崇瓥浼樺厛绾э紙涓ユ牸锛夛細
+//  1. cancel_requested = 1        鈫?cancelled
+//  2. attempt_no >= max_attempts  鈫?failed / max_attempts_exceeded
+//  3. 鍏朵粬                        鈫?pending
+//
+// 鏁翠釜杩囩▼鍦ㄤ竴涓簨鍔″唴锛屼笖鍏堢粨鏉?execution 鍐嶆敼浠诲姟鐘舵€侊紝
+// 淇濊瘉銆屼换浣曟椂鍒婚兘涓嶅瓨鍦ㄤ袱涓椿璺冭疆娆°€嶃€?//
+// 娉ㄦ剰锛氬洖鏀朵笉鏉€杩涚▼銆傚畠涓嶇煡閬?Worker 鍦ㄥ摢锛涙潃杩涚▼鐨勮矗浠诲湪 Worker 渚?// 锛圵orker 閫氳繃缁澶辫触鍙戠幇绉熺害宸插け鏁堬紝闅忓悗鎸?LOST 绾緥鏉€瀛愯繘绋嬫爲锛夈€?func (service *Service) ReclaimExpiredExecution(
+	ctx context.Context, executionID string,
+) (*ReclaimResult, error) {
+	now := service.now().UTC()
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return nil, fmt.Errorf("begin reclaim transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// 1) 璇诲嚭璇ヨ疆淇℃伅锛堜簨鍔″唴锛?	var taskID, status string
+	var attemptNo int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT task_id, status, attempt_no FROM task_executions WHERE id = ?`,
+		executionID).Scan(&taskID, &status, &attemptNo); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: execution %s", domain.ErrNotFound, executionID)
+		}
+		return nil, fmt.Errorf("load execution %s: %w", executionID, err)
+	}
+	if status != string(StatusActive) {
+		// 宸茶鍒殑璺緞澶勭悊杩囷紝骞傜瓑閫€鍑?		return &ReclaimResult{Reclaimed: false, ExecutionID: executionID, TaskID: taskID}, nil
+	}
+
+	// 2) 鏉′欢缁撴潫锛氬彧鏈変粛 active 涓旂‘瀹炶繃鏈熺殑鎵嶅鐞嗐€?	//    WHERE 閲屽甫 lease_expires_at <= now锛岄槻姝€屽垰濂藉湪鎵弿涓庢洿鏂颁箣闂磋缁銆嶃€?	result, err := tx.ExecContext(ctx, `
+		UPDATE task_executions
+		   SET status = 'ended', ended_at = ?, updated_at = ?,
+		       end_reason = 'lease_expired'
+		 WHERE id = ? AND status = 'active' AND lease_expires_at <= ?`,
+		domain.FormatTime(now), domain.FormatTime(now), executionID, domain.FormatTime(now))
+	if err != nil {
+		return nil, fmt.Errorf("end expired execution %s: %w", executionID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("end expired rows: %w", err)
+	}
+	if affected == 0 {
+		// 绔炴€侊細鍦ㄦ壂鎻忎笌鏇存柊涔嬮棿琚画绉熶簡锛屾垨琚埆鐨勮矾寰勭粨鏉熴€?		return &ReclaimResult{Reclaimed: false, ExecutionID: executionID, TaskID: taskID}, nil
+	}
+
+	// 3) 璇讳换鍔′俊鎭互鍐冲畾鍘诲悜
+	var currentStatus string
+	var cancelRequested int
+	var maxAttempts int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT status, cancel_requested, max_attempts FROM tasks WHERE id = ?`,
+		taskID).Scan(&currentStatus, &cancelRequested, &maxAttempts); err != nil {
+		return nil, fmt.Errorf("load task %s for reclaim: %w", taskID, err)
+	}
+
+	// 4) 鍙栨秷璇ヨ疆鎵€鏈?pending 瀹℃壒骞跺啓瀹¤锛堜笌缁撴潫 execution 鍚屼簨鍔★級
+	if err := cancelPendingApprovalsTx(ctx, tx, executionID, "execution ended", now); err != nil {
+		return nil, fmt.Errorf("cancel approvals on reclaim: %w", err)
+	}
+
+	// 4b) 宸插喅绛栦絾鏈‘璁ょ殑瀹℃壒鍙仛璇佹嵁鏀跺熬锛氭爣 unknown锛屼笉鏀逛换鍔″幓鍚戙€?	// approved 鏈‘璁ょ殑浠诲姟鏈€缁堝幓鍚戠敱 U2 鎷嶆澘锛圥2锛夛紝鍦ㄩ偅涔嬪墠浠诲姟鐣欏湪鍘熺姸鎬佷綅锛?	// 涓嶅緱鍥犱负鏈鍥炴敹琚仮澶嶄负鍙墽琛岀姸鎬併€?	if err := markExecutionApprovalsUnknown(ctx, tx, executionID, now); err != nil {
+		return nil, fmt.Errorf("mark unconfirmed approvals on reclaim: %w", err)
+	}
+
+	// 4c) approved 鏈‘璁ゆ椂绂佹鎶婁换鍔℃仮澶嶄负鍙墽琛岀姸鎬侊紙pending/review锛夛細
+	// execution 宸插湪姝ラ 2 鎻愪氦鍨嬬粨鏉燂紙瑙?finishUnconfirmedReclaim 鍚屼簨鍔℃彁浜わ級锛屼换鍔＄暀鍘熺姸鎬佷綅锛?	// 鏈€缁堝幓鍚戠敱 P2 鍦?U2 纭鍚庣粺涓€鍐冲畾锛坒ail-closed锛夈€傛敞鎰忔帰娴嬩笉甯?reply_status='',
+	// unknown 鍚庝粛绠楁湭纭锛岄伩鍏?Phase 4 鍏堟爣 unknown 鍐嶆紡妫€銆?	hasUnconfirmedApproved, err := hasUnconfirmedApprovedApproval(ctx, tx, executionID)
+	if err != nil {
+		return nil, fmt.Errorf("probe unconfirmed approved approvals on reclaim: %w", err)
+	}
+	// 鍙栨秷浼樺厛瑙勫垯锛堜笌 endExecutionWithVerifier / ForceCancel 涓€鑷达級锛歝ancel_requested=1 鏃?	// 涓嶈蛋 fail-closed 钀?failed锛屾敼璧版楠?5 鐨?cancelled 鍒嗘敮锛沘pproved + unknown 璇佹嵁宸插湪 4b 淇濈暀銆?	if hasUnconfirmedApproved && cancelRequested == 0 {
+		blockedResult, blockedErr := service.finishUnconfirmedReclaim(ctx, tx, executionID, taskID, currentStatus, now)
+		if blockedErr != nil {
+			return nil, blockedErr
+		}
+		return blockedResult, nil
+	}
+
+	// 5) 鎸変紭鍏堢骇鍐冲畾浠诲姟鍘诲悜
+	var nextStatus task.Status
+	var outcome Outcome
+	var errorCode, errorMessage, reason string
+
+	switch {
+	case cancelRequested == 1:
+		nextStatus = task.StatusCancelled
+		outcome = OutcomeCancelled
+		reason = "cancelled_on_reclaim"
+	case attemptNo >= maxAttempts:
+		nextStatus = task.StatusFailed
+		outcome = OutcomeFailed
+		errorCode = "max_attempts_exceeded"
+		errorMessage = fmt.Sprintf("reached max attempts (%d) after lease expiry", maxAttempts)
+		reason = "lease_expired_max_attempts"
+	default:
+		nextStatus = task.StatusPending
+		outcome = OutcomeAbandoned
+		reason = "lease_expired"
+	}
+
+	// 6) 鏍￠獙鐘舵€佹満鍏佽璇ユ祦杞紙闃叉鑴忔暟鎹闈欓粯鎺ㄨ繘锛夈€?	// 鏍￠獙澶辫触璇存槑浠诲姟澶勪簬鏃犳硶瑙ｉ噴鐨勭姸鎬侊細鎸夊潖琛屾敹灏撅紝鎻愪氦銆岀粨鏉?execution +
+	// 鍐欏璁°€嶏紝浠诲姟淇濇寔鍘熺姸鎬佷笉鍔ㄣ€俥xecution 宸茬粨鏉熷垯涓嶅啀琚?ListExpired 閫変腑锛?	// 涓嶄細姣忓懆鏈熼噸澶嶅け璐ャ€俛pproved 鏈‘璁ょ殑浠诲姟鍘诲悜鏄?U2 鍐崇瓥锛圥2锛夛紝P1 涓嶆敼鍘诲悜锛?	// 鍙湪璇佹嵁灞傛妸宸插喅绛栨湭纭鏍囦负 unknown锛堣 cancelPending 涔嬪悗鐨勮ˉ鍐欙級銆?	if err := task.ValidateTransition(task.Status(currentStatus), nextStatus); err != nil {
+		blockedResult, blockedErr := service.finishBlockedReclaim(ctx, tx, executionID, taskID, currentStatus, string(nextStatus), now)
+		if blockedErr != nil {
+			return nil, blockedErr
+		}
+		return blockedResult, nil
+	}
+
+	// 7) 鍐?outcome锛圗nd 宸插啓杩?status/ended_at锛岃繖閲岃ˉ outcome锛?	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_executions SET outcome = ?, end_reason = ?, updated_at = ? WHERE id = ?`,
+		string(outcome), reason, domain.FormatTime(now), executionID); err != nil {
+		return nil, fmt.Errorf("set execution outcome: %w", err)
+	}
+
+	// 8) 鏇存柊浠诲姟
+	backToPending := nextStatus == task.StatusPending
+	// 鍥?pending 鎴栧彇娑堣惤缁堟€佹椂娓呬换鍔″崰鐢ㄦ寚閽堬紱Agent 鎸囬拡鍦ㄦ楠?9 鍚屾閲嶇疆銆?	clearPointers := backToPending || nextStatus == task.StatusCancelled
+	var finishedAt any
+	if !backToPending {
+		finishedAt = domain.FormatTime(now)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = ?,
+		       error_code = ?,
+		       error_message = CASE WHEN ? = '' THEN error_message ELSE ? END,
+		       finished_at = COALESCE(?, finished_at),
+		       agent_id = CASE WHEN ? = 1 THEN NULL ELSE agent_id END,
+		       current_execution_id = CASE WHEN ? = 1 THEN NULL ELSE current_execution_id END,
+		       updated_at = ?
+		 WHERE id = ?`,
+		string(nextStatus), errorCode,
+		errorMessage, errorMessage,
+		finishedAt,
+		boolToInt(clearPointers), boolToInt(clearPointers),
+		domain.FormatTime(now), taskID); err != nil {
+		return nil, fmt.Errorf("update task %s after reclaim: %w", taskID, err)
+	}
+
+	// 9) 閲嶇疆 Agent 鎸囬拡锛堝洖 pending 鎴栧彇娑堢粓鎬佹椂锛?	if clearPointers {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agents
+			   SET status = 'online', current_task_id = NULL, current_execution_id = NULL, updated_at = ?
+			 WHERE current_task_id = ?`, domain.FormatTime(now), taskID); err != nil {
+			return nil, fmt.Errorf("reset agent pointer after reclaim: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit reclaim: %w", err)
+	}
+
+	service.publisher.Publish("task.execution.ended", map[string]any{
+		"task_id": taskID, "execution_id": executionID, "outcome": string(outcome),
+	})
+	service.publisher.Publish("task.updated", map[string]any{
+		"task_id": taskID, "status": string(nextStatus),
+	})
+
+	return &ReclaimResult{
+		Reclaimed:        true,
+		TaskID:           taskID,
+		ExecutionID:      executionID,
+		TaskStatus:       nextStatus,
+		ExecutionOutcome: outcome,
+	}, nil
+}
+
+// ReclaimAllExpired 鎵弿骞跺洖鏀舵墍鏈夎繃鏈熻疆娆★紝杩斿洖鎴愬姛鍥炴敹鐨勬暟閲忋€?//
+// 閫愭潯鐙珛浜嬪姟锛屽崟鏉″け璐ヤ笉闃诲鏁存壒銆?func (service *Service) ReclaimAllExpired(ctx context.Context, limit int) (int, error) {
+	expired, err := service.store.ListExpired(ctx, service.now().UTC(), limit)
+	if err != nil {
+		return 0, err
+	}
+
+	reclaimed := 0
+	var firstError error
+	for _, item := range expired {
+		result, err := service.ReclaimExpiredExecution(ctx, item.ID)
+		if err != nil {
+			// 璁板綍骞剁户缁細涓€鏉″け璐ヤ笉鑳芥嫋浣忔暣鎵?			if firstError == nil {
+				firstError = fmt.Errorf("reclaim execution %s: %w", item.ID, err)
+			}
+			continue
+		}
+		if result.Reclaimed {
+			reclaimed++
+		}
+	}
+	return reclaimed, firstError
+}
+
+// LockTaskForCancel 鏍囪浠诲姟璇锋眰鍙栨秷锛屽苟鍙栨秷璇ヨ疆 pending 瀹℃壒銆?//
+// 杩斿洖鏄惁鐪熺殑闇€瑕侀€氱煡 Worker锛坈laimed/running/waiting_approval 鎵嶉渶瑕侊級銆?func (service *Service) LockTaskForCancel(ctx context.Context, taskID, reason string) (bool, error) {
+	now := service.now().UTC()
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return false, fmt.Errorf("begin cancel transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var currentStatusStr string
+	var currentExecutionID sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT status, current_execution_id FROM tasks WHERE id = ?`, taskID,
+	).Scan(&currentStatusStr, &currentExecutionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("%w: task %s", domain.ErrNotFound, taskID)
+		}
+		return false, fmt.Errorf("load task %s: %w", taskID, err)
+	}
+
+	current := task.Status(currentStatusStr)
+
+	// 缁堟€佷笉鍙彇娑?	if !task.CanTransition(current, task.StatusCancelled) {
+		return false, fmt.Errorf("%w: cannot cancel task in status %s", domain.ErrInvalidTransition, current)
+	}
+
+	needsWorker := current.OccupiesExecution()
+
+	// pending / review锛氱洿鎺ョ疆 cancelled锛屾棤闇€ Worker 閰嶅悎
+	if !needsWorker {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET status = 'cancelled',
+			       cancel_requested = 1,
+			       cancel_requested_at = ?,
+			       cancel_reason = ?,
+			       finished_at = ?,
+			       updated_at = ?
+			 WHERE id = ?`,
+			domain.FormatTime(now), reason, domain.FormatTime(now), domain.FormatTime(now),
+			taskID); err != nil {
+			return false, fmt.Errorf("cancel task directly: %w", err)
+		}
+	} else {
+		// 鎵ц涓細鍙疆鏍囪锛岀瓑 Worker 鍝嶅簲
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			   SET cancel_requested = 1, cancel_requested_at = ?, cancel_reason = ?, updated_at = ?
+			 WHERE id = ?`,
+			domain.FormatTime(now), reason, domain.FormatTime(now), taskID); err != nil {
+			return false, fmt.Errorf("mark cancel requested: %w", err)
+		}
+
+		// 鍙栨秷璇ヨ疆 pending 瀹℃壒骞跺啓瀹¤锛氱敤鎴峰凡鍙栨秷锛屼笉闇€瑕佸啀绛変粬鎵瑰噯
+		if currentExecutionID.Valid && currentExecutionID.String != "" {
+			if err := cancelPendingApprovalsTx(
+				ctx, tx, currentExecutionID.String, "task cancelled", now); err != nil {
+				return false, fmt.Errorf("cancel approvals on task cancel: %w", err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit cancel: %w", err)
+	}
+
+	if !needsWorker {
+		service.publisher.Publish("task.updated", map[string]any{
+			"task_id": taskID, "status": "cancelled",
+		})
+	}
+	return needsWorker, nil
+}
+
+// ForceCancelExpired 寮哄埗鍙栨秷瓒呰繃瀹介檺鏈熶粛鏈‘璁ょ粓姝㈢殑浠诲姟銆?//
+// 鍦烘櫙锛欻ub 宸茬疆 cancel_requested锛屼絾 Worker 涓€鐩存病鍝嶅簲锛堢綉缁滄柇/杩涚▼鍗℃锛夈€?// 瓒呰繃 cancel_grace_seconds 鍚庣敱鍚庡彴寮哄埗鏀跺熬锛屽苟鎶?execution 缁撴潫鎺夈€?func (service *Service) ForceCancelExpired(
+	ctx context.Context, taskID string, graceSeconds int,
+) (bool, error) {
+	now := service.now().UTC()
+	cutoff := now.Add(-time.Duration(graceSeconds) * time.Second)
+
+	tx, err := database.WriteTx(ctx, service.db)
+	if err != nil {
+		return false, fmt.Errorf("begin force-cancel transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var currentStatus string
+	var cancelRequestedAt sql.NullString
+	var executionID sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT status, cancel_requested_at, current_execution_id
+		  FROM tasks WHERE id = ?`, taskID,
+	).Scan(&currentStatus, &cancelRequestedAt, &executionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("%w: task %s", domain.ErrNotFound, taskID)
+		}
+		return false, fmt.Errorf("load task %s: %w", taskID, err)
+	}
+
+	current := task.Status(currentStatus)
+	if !current.OccupiesExecution() {
+		return false, nil // 宸茬粡涓嶅湪鎵ц涓紝鏃犻渶寮哄埗
+	}
+	if !cancelRequestedAt.Valid {
+		return false, nil // 娌¤姹傚彇娑?	}
+	requestedAt, err := domain.ParseTime(cancelRequestedAt.String)
+	if err != nil {
+		return false, fmt.Errorf("parse cancel_requested_at: %w", err)
+	}
+	if requestedAt.After(cutoff) {
+		return false, nil // 杩樻病鍒板闄愭湡
+	}
+
+	// 缁撴潫 execution锛堣嫢瀛樺湪锛?	if executionID.Valid && executionID.String != "" {
+		endResult, err := tx.ExecContext(ctx, `
+			UPDATE task_executions
+			   SET status = 'ended', outcome = 'cancelled', ended_at = ?,
+			       end_reason = 'cancel_not_acknowledged', updated_at = ?
+			 WHERE id = ? AND status = 'active'`,
+			domain.FormatTime(now), domain.FormatTime(now), executionID.String)
+		if err != nil {
+			return false, fmt.Errorf("end execution on force cancel: %w", err)
+		}
+		endedRows, err := endResult.RowsAffected()
+		if err != nil {
+			return false, fmt.Errorf("end execution on force cancel rows: %w", err)
+		}
+		if endedRows == 0 {
+			// 姝ｅ父绔炰簤涓嬩笉浼氳蛋鍒拌繖閲岋紙鍐欎簨鍔′覆琛岋級锛涜蛋鍒拌繖閲屾剰鍛崇潃棰勫厛瀛樺湪鐨勮剰鐘舵€併€?			// 涓嶅亣瑁呮湰娆＄粨鏉熶簡瀹冿紝浠嶆寜鐢ㄦ埛鍙栨秷鎰忓浘鎶婁换鍔＄疆涓?cancelled锛屼緵浜哄伐鎺掓煡銆?			slog.Warn("force cancel found execution already ended", "task_id", taskID, "execution_id", executionID.String)
+		}
+		if err := cancelPendingApprovalsTx(
+			ctx, tx, executionID.String, "execution ended", now); err != nil {
+			return false, fmt.Errorf("cancel approvals on force cancel: %w", err)
+		}
+		if err := markExecutionApprovalsUnknown(ctx, tx, executionID.String, now); err != nil {
+			return false, fmt.Errorf("mark unconfirmed approvals on force cancel: %w", err)
+		}
+	}
+
+	// U2 fail-closed: approved unconfirmed keeps approval 'approved' + reply unknown, never masquerades.
+	if executionID.Valid && executionID.String != "" {
+		hasUnconfirmedApproved, err := hasUnconfirmedApprovedApproval(ctx, tx, executionID.String)
+		if err != nil {
+			return false, fmt.Errorf("probe unconfirmed approved approvals on force cancel: %w", err)
+		}
+		if hasUnconfirmedApproved {
+			if err := insertAuditEvent(ctx, tx, auditEventInput{
+				Action: "approval.delivery_unknown", Actor: "system", TargetType: "task",
+				TargetID: taskID, TaskID: taskID, ExecutionID: executionID.String,
+				Details: map[string]any{"reason": "approval_delivery_unknown", "cancel_not_acknowledged": true},
+			}, now); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	// 浠诲姟寮哄埗缃?cancelled锛屽苟璁板綍銆屾湭纭缁堟銆?	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = 'cancelled',
+		       error_code = 'cancel_not_acknowledged',
+		       error_message = 'worker did not acknowledge cancellation within grace period',
+		       finished_at = ?,
+		       agent_id = NULL,
+		       current_execution_id = NULL,
+		       updated_at = ?
+		 WHERE id = ?`,
+		domain.FormatTime(now), domain.FormatTime(now), taskID); err != nil {
+		return false, fmt.Errorf("force cancel task: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agents
+		   SET status = 'offline', current_task_id = NULL, current_execution_id = NULL, updated_at = ?
+		 WHERE current_task_id = ?`, domain.FormatTime(now), taskID); err != nil {
+		return false, fmt.Errorf("reset agent on force cancel: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit force cancel: %w", err)
+	}
+
+	service.publisher.Publish("task.updated", map[string]any{
+		"task_id": taskID, "status": "cancelled", "error_code": "cancel_not_acknowledged",
+	})
+	return true, nil
+}
+
+func (service *Service) finishBlockedReclaim(
+	ctx context.Context, tx *sql.Tx, executionID, taskID, currentStatus, targetStatus string, now time.Time,
+) (*ReclaimResult, error) {
+	// execution 宸插湪姝ラ 2 琚潯浠剁粨鏉燂紙status='active' AND 宸茶繃鏈熻皳璇嶅懡涓級锛?	// 杩欓噷鍙ˉ outcome/end_reason 涓庡璁★紝涓嶉噸澶嶇粨鏉燂紙閬垮厤浜屾缁撴潫鎶ラ敊锛夈€?	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_executions SET outcome = 'failed', end_reason = 'reclaim_invalid_transition', updated_at = ? WHERE id = ?`,
+		domain.FormatTime(now), executionID); err != nil {
+		return nil, fmt.Errorf("finish blocked reclaim execution %s: %w", executionID, err)
+	}
+
+	if err := insertAuditEvent(ctx, tx, auditEventInput{
+		Action: "reclaim.blocked_transition", Actor: "system", TargetType: "execution",
+		TargetID: executionID, TaskID: taskID, ExecutionID: executionID,
+		Details: map[string]any{"current_status": currentStatus, "target_status": targetStatus},
+	}, now); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit blocked reclaim: %w", err)
+	}
+
+	slog.Warn("reclaim blocked by invalid transition; execution ended, task left untouched",
+		"task_id", taskID, "execution_id", executionID, "current_status", currentStatus, "target_status", targetStatus)
+	service.publisher.Publish("task.execution.ended", map[string]any{
+		"task_id": taskID, "execution_id": executionID, "outcome": string(OutcomeFailed),
+	})
+	return &ReclaimResult{
+		Reclaimed: false, TaskID: taskID, ExecutionID: executionID,
+		TaskStatus: task.Status(currentStatus), ExecutionOutcome: OutcomeFailed,
+	}, nil
+}
+
+// finishUnconfirmedReclaim 鏄?U2 Fail-Closed 缁堢偣锛?// approved 鏈‘璁ゆ椂浠诲姟钀?failed(approval_delivery_unknown)锛屾竻浠诲姟涓?Agent 鍗犵敤鎸囬拡锛?// execution 浠?failed 缁撴潫锛涘鎵逛繚鐣?approved + reply_status=unknown锛堜笂鏂?markExecutionApprovalsUnknown 宸插啓璇佹嵁锛夈€?// 涓嶅洖 pending锛氫汉宸ラ噸璇曞繀椤绘柊寤?execution锛屾棫杞杩熷埌娑堟伅涓嶅緱瑕嗙洊鏂拌疆娆°€?func (service *Service) finishUnconfirmedReclaim(
+	ctx context.Context, tx *sql.Tx, executionID, taskID, currentStatus string, now time.Time,
+) (*ReclaimResult, error) {
+	if err := task.ValidateTransition(task.Status(currentStatus), task.StatusFailed); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE task_executions SET outcome = 'failed', end_reason = 'reclaim_approved_unconfirmed', updated_at = ? WHERE id = ?`,
+		domain.FormatTime(now), executionID); err != nil {
+		return nil, fmt.Errorf("finish unconfirmed reclaim execution %s: %w", executionID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		   SET status = 'failed',
+		       error_code = 'approval_delivery_unknown',
+		       error_message = 'approved approval was not confirmed before execution ended',
+		       finished_at = ?,
+		       agent_id = NULL,
+		       current_execution_id = NULL,
+		       updated_at = ?
+		 WHERE id = ?`,
+		domain.FormatTime(now), domain.FormatTime(now), taskID); err != nil {
+		return nil, fmt.Errorf("fail task on unconfirmed approved reclaim: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agents
+		   SET status = 'online', current_task_id = NULL, current_execution_id = NULL, updated_at = ?
+		 WHERE current_task_id = ?`, domain.FormatTime(now), taskID); err != nil {
+		return nil, fmt.Errorf("reset agent pointer on unconfirmed approved reclaim: %w", err)
+	}
+
+	if err := insertAuditEvent(ctx, tx, auditEventInput{
+		Action: "reclaim.approved_unconfirmed", Actor: "system", TargetType: "execution",
+		TargetID: executionID, TaskID: taskID, ExecutionID: executionID,
+		Details: map[string]any{"current_status": currentStatus, "reason": "approval_delivery_unknown"},
+	}, now); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit unconfirmed reclaim: %w", err)
+	}
+
+	slog.Warn("reclaim failed task due to unconfirmed approved approval; execution ended",
+		"task_id", taskID, "execution_id", executionID, "current_status", currentStatus)
+	service.publisher.Publish("task.execution.ended", map[string]any{
+		"task_id": taskID, "execution_id": executionID, "outcome": string(OutcomeFailed),
+	})
+	service.publisher.Publish("task.updated", map[string]any{
+		"task_id": taskID, "status": string(task.StatusFailed), "error_code": "approval_delivery_unknown",
+	})
+	return &ReclaimResult{
+		Reclaimed: true, TaskID: taskID, ExecutionID: executionID,
+		TaskStatus: task.StatusFailed, ExecutionOutcome: OutcomeFailed,
+	}, nil
+}
+
+========================================================================
+文件路径：internal/execution/service_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+// recordingPublisher 璁板綍鍙戝竷鐨勪簨浠讹紝渚夸簬鏂█銆孋ommit 鍚庢墠鍙戜簨浠躲€嶃€?type recordingPublisher struct {
+	mutex  sync.Mutex
+	events []string
+}
+
+func (publisher *recordingPublisher) Publish(eventType string, _ any) {
+	publisher.mutex.Lock()
+	defer publisher.mutex.Unlock()
+	publisher.events = append(publisher.events, eventType)
+}
+
+func (publisher *recordingPublisher) reset() {
+	publisher.mutex.Lock()
+	defer publisher.mutex.Unlock()
+	publisher.events = nil
+}
+
+func (publisher *recordingPublisher) snapshot() []string {
+	publisher.mutex.Lock()
+	defer publisher.mutex.Unlock()
+	copied := make([]string, len(publisher.events))
+	copy(copied, publisher.events)
+	return copied
+}
+
+// testEnv 鏄竴濂楀畬鏁寸殑娴嬭瘯鐜銆?type testEnv struct {
+	db           *sql.DB
+	service      *execution.Service
+	publisher    *recordingPublisher
+	projectID    string
+	artifactsDir string
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+
+	db, err := database.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	if _, err := database.Migrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	publisher := &recordingPublisher{}
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts")
+	service := execution.NewService(db, execution.Config{
+		LeaseSeconds: 300,
+		ArtifactsDir: artifactsDir,
+	}, publisher)
+
+	env := &testEnv{
+		db: db, service: service, publisher: publisher, artifactsDir: artifactsDir,
+	}
+
+	// 寤轰竴涓」鐩笌涓€涓?Agent锛屼緵棰嗗彇浣跨敤
+	env.projectID = "project-1"
+	now := domain.NowText()
+	if _, err := db.Exec(`
+		INSERT INTO projects (id, name, root_path, root_path_key, created_at, updated_at)
+		VALUES (?, 'demo', 'D:/demo', 'd:/demo', ?, ?)`, env.projectID, now, now); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO agents (id, name, status, token_hash, created_at, updated_at)
+		VALUES ('agent-1', 'worker-1', 'online', 'hash-1', ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert agent: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO agents (id, name, status, token_hash, created_at, updated_at)
+		VALUES ('agent-2', 'worker-2', 'online', 'hash-2', ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert agent: %v", err)
+	}
+
+	return env
+}
+
+// createTask 鐩存帴鍐欏簱鍒涘缓浠诲姟锛圕reateTask 灞?task 鍖咃紝鏈寘娴嬭瘯涓嶄緷璧栧畠锛夈€?func (env *testEnv) createTask(t *testing.T, taskID string, priority int, model string) {
+	t.Helper()
+	now := domain.NowText()
+	_, err := env.db.Exec(`
+		INSERT INTO tasks (id, project_id, title, description, priority, model,
+		                   created_at, updated_at)
+		VALUES (?, ?, 'task', 'desc', ?, ?, ?, ?)`,
+		taskID, env.projectID, priority, model, now, now)
+	if err != nil {
+		t.Fatalf("create task %s: %v", taskID, err)
+	}
+}
+
+func (env *testEnv) taskStatus(t *testing.T, taskID string) task.Status {
+	t.Helper()
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM tasks WHERE id = ?`, taskID).Scan(&status); err != nil {
+		t.Fatalf("read task status: %v", err)
+	}
+	return task.Status(status)
+}
+
+func (env *testEnv) taskErrorCode(t *testing.T, taskID string) string {
+	t.Helper()
+	var code string
+	if err := env.db.QueryRow(
+		`SELECT error_code FROM tasks WHERE id = ?`, taskID).Scan(&code); err != nil {
+		t.Fatalf("read task error_code: %v", err)
+	}
+	return code
+}
+
+func (env *testEnv) attemptCount(t *testing.T, taskID string) int {
+	t.Helper()
+	var count int
+	if err := env.db.QueryRow(
+		`SELECT attempt_count FROM tasks WHERE id = ?`, taskID).Scan(&count); err != nil {
+		t.Fatalf("read attempt_count: %v", err)
+	}
+	return count
+}
+
+func (env *testEnv) executionStatus(t *testing.T, executionID string) execution.Status {
+	t.Helper()
+	var status string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_executions WHERE id = ?`, executionID).Scan(&status); err != nil {
+		t.Fatalf("read execution status: %v", err)
+	}
+	return execution.Status(status)
+}
+
+func (env *testEnv) activeExecutionCount(t *testing.T, taskID string) int {
+	t.Helper()
+	var count int
+	if err := env.db.QueryRow(
+		`SELECT COUNT(*) FROM task_executions WHERE task_id = ? AND status = 'active'`,
+		taskID).Scan(&count); err != nil {
+		t.Fatalf("count active executions: %v", err)
+	}
+	return count
+}
+
+func (env *testEnv) executionCount(t *testing.T, taskID string) int {
+	t.Helper()
+	var count int
+	if err := env.db.QueryRow(
+		`SELECT COUNT(*) FROM task_executions WHERE task_id = ?`, taskID).Scan(&count); err != nil {
+		t.Fatalf("count executions: %v", err)
+	}
+	return count
+}
+
+// claimTokenPersistedAsHashOnly 鏂█鏁版嵁搴撻噷瀛樼殑鏄搱甯岃€岄潪鏄庢枃銆?func (env *testEnv) assertTokenStoredAsHash(t *testing.T, executionID, plainToken string) {
+	t.Helper()
+	var storedHash string
+	if err := env.db.QueryRow(
+		`SELECT claim_token_hash FROM task_executions WHERE id = ?`, executionID,
+	).Scan(&storedHash); err != nil {
+		t.Fatalf("read claim_token_hash: %v", err)
+	}
+	if storedHash == plainToken {
+		t.Fatal("claim token must not be stored in plaintext")
+	}
+	if storedHash != execution.HashClaimToken(plainToken) {
+		t.Fatalf("stored hash does not match SHA-256 of plain token")
+	}
+	if len(storedHash) != 64 {
+		t.Fatalf("expected 64-char sha256 hex, got %d chars", len(storedHash))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 棰嗗彇
+// ---------------------------------------------------------------------------
+
+func TestClaimCreatesExecutionAndReturnsTokenOnce(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+
+	result, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if result.TaskID != "task-1" {
+		t.Fatalf("expected task-1, got %s", result.TaskID)
+	}
+	if result.ExecutionID == "" {
+		t.Fatal("expected a non-empty execution id")
+	}
+	if result.ClaimToken == "" {
+		t.Fatal("expected a non-empty claim token")
+	}
+	if result.AttemptNo != 1 {
+		t.Fatalf("expected attempt 1, got %d", result.AttemptNo)
+	}
+
+	// 浠诲姟鐘舵€佷笌璁℃暟
+	if status := env.taskStatus(t, "task-1"); status != task.StatusClaimed {
+		t.Fatalf("expected claimed, got %s", status)
+	}
+	if count := env.attemptCount(t, "task-1"); count != 1 {
+		t.Fatalf("expected attempt_count 1, got %d", count)
+	}
+	if count := env.activeExecutionCount(t, "task-1"); count != 1 {
+		t.Fatalf("expected 1 active execution, got %d", count)
+	}
+
+	// claim token 鍙瓨鍝堝笇
+	env.assertTokenStoredAsHash(t, result.ExecutionID, result.ClaimToken)
+
+	// 绗?0 姝ョ敱 Hub 鍐欏叆
+	var stepName string
+	if err := env.db.QueryRow(`
+		SELECT step_name FROM task_steps WHERE execution_id = ? AND step_index = 0`,
+		result.ExecutionID).Scan(&stepName); err != nil {
+		t.Fatalf("read claimed step: %v", err)
+	}
+	if stepName != "claimed" {
+		t.Fatalf("expected step_name 'claimed', got %q", stepName)
+	}
+
+	// 浜嬩欢鍦?Commit 涔嬪悗鍙戝竷
+	events := env.publisher.snapshot()
+	if len(events) == 0 {
+		t.Fatal("expected events to be published after commit")
+	}
+}
+
+func TestClaimReturnsNoTaskAvailableWhenQueueEmpty(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	_, err := env.service.Claim(ctx, "agent-1", nil)
+	if !errors.Is(err, domain.ErrNoTaskAvailable) {
+		t.Fatalf("expected ErrNoTaskAvailable, got %v", err)
+	}
+}
+
+func TestClaimRespectsPriority(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "low", 10, "")
+	env.createTask(t, "high", 90, "")
+	env.createTask(t, "mid", 50, "")
+
+	result, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if result.TaskID != "high" {
+		t.Fatalf("expected highest priority task, got %s", result.TaskID)
+	}
+}
+
+func TestClaimSkipsTasksWithUnsupportedModel(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	// 鍙敮鎸?model-a锛屼絾楂樹紭鍏堢骇浠诲姟瑕佹眰 model-b
+	env.createTask(t, "needs-b", 90, "provider/model-b")
+	env.createTask(t, "needs-a", 10, "provider/model-a")
+
+	result, err := env.service.Claim(ctx, "agent-1", []string{"provider/model-a"})
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if result.TaskID != "needs-a" {
+		t.Fatalf("expected the task this agent can run, got %s", result.TaskID)
+	}
+
+	// 涓嶆敮鎸佺殑浠诲姟浠嶇暀鍦ㄩ槦鍒楅噷锛堜笉鏄?failed锛?	if status := env.taskStatus(t, "needs-b"); status != task.StatusPending {
+		t.Fatalf("unsupported-model task should stay pending, got %s", status)
+	}
+}
+
+func TestClaimAllowsTasksWithoutSpecifiedModel(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	// 鏈寚瀹氭ā鍨嬬殑浠诲姟鍙互鐢?Worker 榛樿妯″瀷鎵ц
+	env.createTask(t, "no-model", 50, "")
+
+	result, err := env.service.Claim(ctx, "agent-1", []string{"provider/only-this"})
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if result.TaskID != "no-model" {
+		t.Fatalf("expected no-model task, got %s", result.TaskID)
+	}
+}
+
+func TestClaimSkipsCancelledTask(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested = 1 WHERE id = 'task-1'`); err != nil {
+		t.Fatalf("set cancel_requested: %v", err)
+	}
+
+	_, err := env.service.Claim(ctx, "agent-1", nil)
+	if !errors.Is(err, domain.ErrNoTaskAvailable) {
+		t.Fatalf("cancelled task must not be claimable, got %v", err)
+	}
+}
+
+// 鏍稿績骞跺彂娴嬭瘯锛?0 涓?goroutine 鎶㈠悓涓€浠诲姟锛屽彧鑳芥湁 1 涓垚鍔熴€?func TestConcurrentClaimOnlyOneWins(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+
+	const contenders = 20
+	var successes int64
+	var noTask int64
+	var otherErrors int64
+
+	start := make(chan struct{})
+	var wait sync.WaitGroup
+	wait.Add(contenders)
+
+	for index := 0; index < contenders; index++ {
+		go func() {
+			defer wait.Done()
+			<-start // 灏介噺鍚屾椂璧疯窇
+
+			_, err := env.service.Claim(ctx, "agent-1", nil)
+			switch {
+			case err == nil:
+				atomic.AddInt64(&successes, 1)
+			case errors.Is(err, domain.ErrNoTaskAvailable):
+				atomic.AddInt64(&noTask, 1)
+			default:
+				atomic.AddInt64(&otherErrors, 1)
+				t.Logf("unexpected claim error: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wait.Wait()
+
+	if successes != 1 {
+		t.Fatalf("expected exactly 1 successful claim, got %d", successes)
+	}
+	if noTask != contenders-1 {
+		t.Fatalf("expected %d no-task results, got %d", contenders-1, noTask)
+	}
+	if otherErrors != 0 {
+		t.Fatalf("expected no unexpected errors, got %d", otherErrors)
+	}
+
+	// 鏁版嵁搴撳眰鐨勫鏍革細鍙湁涓€鏉?execution
+	if count := env.executionCount(t, "task-1"); count != 1 {
+		t.Fatalf("expected exactly 1 execution row, got %d", count)
+	}
+	if count := env.attemptCount(t, "task-1"); count != 1 {
+		t.Fatalf("expected attempt_count to be 1 (not 20), got %d", count)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 鐢熷懡鍛ㄦ湡锛歳unning / review / 鏂颁竴杞?// ---------------------------------------------------------------------------
+
+func TestMarkRunningAndCompleteToReview(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	if err := env.service.MarkRunning(ctx, claim.TaskID, claim.ExecutionID, tokenHash); err != nil {
+		t.Fatalf("MarkRunning: %v", err)
+	}
+	if status := env.taskStatus(t, "task-1"); status != task.StatusRunning {
+		t.Fatalf("expected running, got %s", status)
+	}
+
+	if err := env.service.CompleteExecution(
+		ctx, claim.TaskID, claim.ExecutionID, tokenHash, "done",
+	); err != nil {
+		t.Fatalf("CompleteExecution: %v", err)
+	}
+
+	// 杩?review 鏃?execution 蹇呴』缁撴潫锛堝惁鍒欑绾︽竻鐞嗕細閲嶆柊娲惧彂锛?	if status := env.taskStatus(t, "task-1"); status != task.StatusReview {
+		t.Fatalf("expected review, got %s", status)
+	}
+	if status := env.executionStatus(t, claim.ExecutionID); status != execution.StatusEnded {
+		t.Fatalf("expected execution ended at review, got %s", status)
+	}
+	if count := env.activeExecutionCount(t, "task-1"); count != 0 {
+		t.Fatalf("review must have no active execution, got %d", count)
+	}
+
+	// review 鐘舵€佷笅鏃?token 涓嶈兘鍐嶄笂鎶?	if _, err := env.service.RenewLease(ctx, claim.ExecutionID, tokenHash); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("expected renewal to fail after review, got %v", err)
+	}
+}
+
+// 缁撴潫鏃ц疆娆″悗鍙互鍒涘缓鏂拌疆娆★紙澶氳疆鍘嗗彶淇濈暀锛夈€?func TestNewExecutionAfterPreviousEnded(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+
+	first, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("first Claim: %v", err)
+	}
+	firstHash := execution.HashClaimToken(first.ClaimToken)
+	if err := env.service.MarkRunning(ctx, first.TaskID, first.ExecutionID, firstHash); err != nil {
+		t.Fatalf("MarkRunning: %v", err)
+	}
+	if err := env.service.CompleteExecution(ctx, first.TaskID, first.ExecutionID, firstHash, "v1"); err != nil {
+		t.Fatalf("CompleteExecution: %v", err)
+	}
+
+	// 妯℃嫙楠屾敹閫€鍥烇細review -> pending
+	if _, err := env.db.Exec(`
+		UPDATE tasks SET status='pending', review_note='缂哄皯娴嬭瘯' WHERE id='task-1'`); err != nil {
+		t.Fatalf("reject task: %v", err)
+	}
+
+	second, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("second Claim: %v", err)
+	}
+	if second.ExecutionID == first.ExecutionID {
+		t.Fatal("second attempt must create a new execution id")
+	}
+	if second.AttemptNo != 2 {
+		t.Fatalf("expected attempt 2, got %d", second.AttemptNo)
+	}
+
+	// 涓よ疆鍘嗗彶閮戒繚鐣?	if count := env.executionCount(t, "task-1"); count != 2 {
+		t.Fatalf("expected 2 executions preserved, got %d", count)
+	}
+	if count := env.activeExecutionCount(t, "task-1"); count != 1 {
+		t.Fatalf("expected exactly 1 active execution, got %d", count)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 鏃ц疆娆¤繜鍒颁笂鎶?// ---------------------------------------------------------------------------
+
+func TestLateReportFromOldExecutionIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+
+	first, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("first Claim: %v", err)
+	}
+	firstHash := execution.HashClaimToken(first.ClaimToken)
+
+	// 鐩存帴鎶婄涓€杞粨鏉燂紙妯℃嫙琚洖鏀讹級
+	if err := env.service.ReleaseExecution(
+		ctx, first.TaskID, first.ExecutionID, firstHash, "worker_shutdown",
+	); err != nil {
+		t.Fatalf("ReleaseExecution: %v", err)
+	}
+
+	// 鏂?Worker 棰嗗埌鏂颁竴杞?	second, err := env.service.Claim(ctx, "agent-2", nil)
+	if err != nil {
+		t.Fatalf("second Claim: %v", err)
+	}
+
+	// 鏃?Worker 鐢ㄦ棫 token 涓婃姤锛屽繀椤昏鎷?	if err := env.service.MarkRunning(
+		ctx, first.TaskID, first.ExecutionID, firstHash,
+	); !errors.Is(err, domain.ErrExecutionEnded) {
+		t.Fatalf("expected ErrExecutionEnded for old execution, got %v", err)
+	}
+
+	if _, err := env.service.RenewLease(
+		ctx, first.ExecutionID, firstHash,
+	); err == nil {
+		t.Fatal("old execution must not be able to renew its lease")
+	}
+
+	// 鏂拌疆娆′笉鍙楀奖鍝?	secondHash := execution.HashClaimToken(second.ClaimToken)
+	if err := env.service.MarkRunning(
+		ctx, second.TaskID, second.ExecutionID, secondHash,
+	); err != nil {
+		t.Fatalf("new execution should work fine: %v", err)
+	}
+}
+
+func TestWrongClaimTokenIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	// 鐢ㄩ敊璇殑 token
+	wrongHash := execution.HashClaimToken("ct_wrong_token_value")
+	err = env.service.MarkRunning(ctx, claim.TaskID, claim.ExecutionID, wrongHash)
+	if !errors.Is(err, domain.ErrNotLeaseHolder) {
+		t.Fatalf("expected ErrNotLeaseHolder, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 绉熺害缁湡
+// ---------------------------------------------------------------------------
+
+func TestRenewLeaseExtendsExpiry(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	// 鎶婄绾︽敼鎴愬嵆灏嗚繃鏈?	soon := domain.FormatTime(time.Now().UTC().Add(2 * time.Second))
+	if _, err := env.db.Exec(
+		`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		soon, claim.ExecutionID); err != nil {
+		t.Fatalf("shorten lease: %v", err)
+	}
+
+	newExpiry, err := env.service.RenewLease(ctx, claim.ExecutionID, tokenHash)
+	if err != nil {
+		t.Fatalf("RenewLease: %v", err)
+	}
+	if !newExpiry.After(time.Now().Add(200 * time.Second)) {
+		t.Fatalf("expected lease to be extended substantially, got %v", newExpiry)
+	}
+}
+
+func TestRenewLeaseFailsAfterExpiry(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	// 璁╃绾﹁繃鏈?	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		past, claim.ExecutionID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+
+	// 杩囨湡鐨勭绾︿笉鑳借銆岀画娲汇€嶁€斺€斿惁鍒欏崱姝荤殑 Worker 鑳芥姠鍥炰换鍔?	if _, err := env.service.RenewLease(ctx, claim.ExecutionID, tokenHash); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("expected ErrLeaseExpired, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 鍥炴敹锛氫笁绉嶅幓鍚?// ---------------------------------------------------------------------------
+
+// reclaimWithExpiredLease 鍒堕€犱竴涓绾﹀凡杩囨湡鐨勮疆娆″苟鎵ц鍥炴敹銆?func (env *testEnv) reclaimWithExpiredLease(
+	t *testing.T, executionID string,
+) *execution.ReclaimResult {
+	t.Helper()
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		past, executionID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	result, err := env.service.ReclaimExpiredExecution(context.Background(), executionID)
+	if err != nil {
+		t.Fatalf("ReclaimExpiredExecution: %v", err)
+	}
+	return result
+}
+
+func TestReclaimExpiredGoesBackToPending(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	result := env.reclaimWithExpiredLease(t, claim.ExecutionID)
+
+	if !result.Reclaimed {
+		t.Fatal("expected the execution to be reclaimed")
+	}
+	if result.TaskStatus != task.StatusPending {
+		t.Fatalf("expected pending, got %s", result.TaskStatus)
+	}
+	if status := env.taskStatus(t, "task-1"); status != task.StatusPending {
+		t.Fatalf("expected task back to pending, got %s", status)
+	}
+	if status := env.executionStatus(t, claim.ExecutionID); status != execution.StatusEnded {
+		t.Fatalf("expected execution ended, got %s", status)
+	}
+	if count := env.activeExecutionCount(t, "task-1"); count != 0 {
+		t.Fatalf("expected no active execution after reclaim, got %d", count)
+	}
+	// attempt_count 涓嶅洜鍥炴敹鑰屽噺灏?	if count := env.attemptCount(t, "task-1"); count != 1 {
+		t.Fatalf("expected attempt_count to stay 1, got %d", count)
+	}
+}
+
+func TestReclaimPrefersCancelledOverRequeue(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	// 鏍囪鍙栨秷璇锋眰
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested = 1, cancel_requested_at = ? WHERE id = 'task-1'`,
+		domain.NowText()); err != nil {
+		t.Fatalf("set cancel_requested: %v", err)
+	}
+
+	result := env.reclaimWithExpiredLease(t, claim.ExecutionID)
+
+	// 鍙栨秷浼樺厛浜庨噸鎺掞細杩欐槸闃层€屽彇娑堣鍥炴敹閫昏緫澶嶆椿銆嶇殑鍏抽敭
+	if result.TaskStatus != task.StatusCancelled {
+		t.Fatalf("expected cancelled to win over requeue, got %s", result.TaskStatus)
+	}
+	if status := env.taskStatus(t, "task-1"); status != task.StatusCancelled {
+		t.Fatalf("expected task cancelled, got %s", status)
+	}
+}
+
+func TestReclaimFailsWhenMaxAttemptsReached(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET max_attempts = 1 WHERE id = 'task-1'`); err != nil {
+		t.Fatalf("set max_attempts: %v", err)
+	}
+
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	result := env.reclaimWithExpiredLease(t, claim.ExecutionID)
+
+	if result.TaskStatus != task.StatusFailed {
+		t.Fatalf("expected failed after reaching max attempts, got %s", result.TaskStatus)
+	}
+	if code := env.taskErrorCode(t, "task-1"); code != "max_attempts_exceeded" {
+		t.Fatalf("expected error_code max_attempts_exceeded, got %q", code)
+	}
+}
+
+func TestReclaimIsIdempotent(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	first := env.reclaimWithExpiredLease(t, claim.ExecutionID)
+	if !first.Reclaimed {
+		t.Fatal("first reclaim should succeed")
+	}
+
+	// 绗簩娆″洖鏀跺悓涓€杞锛氬簲璇嗗埆涓恒€屽凡澶勭悊銆嶈€屼笉鏄姤閿?	second, err := env.service.ReclaimExpiredExecution(ctx, claim.ExecutionID)
+	if err != nil {
+		t.Fatalf("second reclaim should not error: %v", err)
+	}
+	if second.Reclaimed {
+		t.Fatal("second reclaim should be a no-op")
+	}
+
+	// 浠诲姟鐘舵€佹病琚簩娆℃敼鍔?	if status := env.taskStatus(t, "task-1"); status != task.StatusPending {
+		t.Fatalf("expected pending, got %s", status)
+	}
+}
+
+func TestReclaimSkipsTaskThatWasRenewed(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	// 鍏堣瀹冭繃鏈燂紝鍐嶇画绉熷洖鏉ワ紙妯℃嫙銆屾壂鎻忓埌浜嗕絾 Worker 鍙婃椂缁銆嶏級
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		past, claim.ExecutionID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+
+	// 娉ㄦ剰锛歊enew 浼氬洜绉熺害宸茶繃鏈熻€屽け璐ワ紝鎵€浠ヨ繖閲岀洿鎺ユ妸绉熺害鏀瑰洖鏈潵锛?	// 妯℃嫙銆岀画绉熸垚鍔熴€嶄箣鍚庣殑鏁版嵁搴撶姸鎬併€?	future := domain.FormatTime(time.Now().UTC().Add(5 * time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		future, claim.ExecutionID); err != nil {
+		t.Fatalf("restore lease: %v", err)
+	}
+
+	result, err := env.service.ReclaimExpiredExecution(ctx, claim.ExecutionID)
+	if err != nil {
+		t.Fatalf("ReclaimExpiredExecution: %v", err)
+	}
+	if result.Reclaimed {
+		t.Fatal("a renewed execution must not be reclaimed")
+	}
+	if status := env.taskStatus(t, "task-1"); status != task.StatusClaimed {
+		t.Fatalf("task should stay claimed, got %s", status)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 閲婃斁锛堝惈 waiting_approval锛?// ---------------------------------------------------------------------------
+
+func TestReleaseExecutionFromWaitingApproval(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	if err := env.service.MarkRunning(ctx, claim.TaskID, claim.ExecutionID, tokenHash); err != nil {
+		t.Fatalf("MarkRunning: %v", err)
+	}
+	// 杩涘叆 waiting_approval
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET status='waiting_approval' WHERE id='task-1'`); err != nil {
+		t.Fatalf("set waiting_approval: %v", err)
+	}
+	// 閫犱竴鏉?pending 瀹℃壒
+	now := domain.NowText()
+	if _, err := env.db.Exec(`
+		INSERT INTO task_approvals
+			(id, task_id, execution_id, action, external_request_id, expires_at, created_at, updated_at)
+		VALUES ('ap-1', 'task-1', ?, 'shell: git push', 'perm-1', ?, ?, ?)`,
+		claim.ExecutionID, domain.FormatTime(time.Now().UTC().Add(time.Hour)), now, now); err != nil {
+		t.Fatalf("insert approval: %v", err)
+	}
+
+	// waiting_approval 蹇呴』鏀寔閲婃斁
+	if err := env.service.ReleaseExecution(
+		ctx, claim.TaskID, claim.ExecutionID, tokenHash, "worker_shutdown",
+	); err != nil {
+		t.Fatalf("ReleaseExecution from waiting_approval: %v", err)
+	}
+
+	if status := env.taskStatus(t, "task-1"); status != task.StatusPending {
+		t.Fatalf("expected pending, got %s", status)
+	}
+	if count := env.activeExecutionCount(t, "task-1"); count != 0 {
+		t.Fatalf("expected no active execution, got %d", count)
+	}
+
+	// pending 瀹℃壒蹇呴』琚竴骞跺彇娑堬紙涓嶈兘鐣欎笅鍍靛案瀹℃壒锛?	var approvalStatus string
+	if err := env.db.QueryRow(
+		`SELECT status FROM task_approvals WHERE id = 'ap-1'`).Scan(&approvalStatus); err != nil {
+		t.Fatalf("read approval: %v", err)
+	}
+	if approvalStatus != "cancelled" {
+		t.Fatalf("expected approval cancelled on release, got %s", approvalStatus)
+	}
+}
+
+func TestReleaseWithCancelRequestGoesToCancelled(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested = 1 WHERE id = 'task-1'`); err != nil {
+		t.Fatalf("set cancel_requested: %v", err)
+	}
+
+	if err := env.service.ReleaseExecution(
+		ctx, claim.TaskID, claim.ExecutionID, tokenHash, "worker_shutdown",
+	); err != nil {
+		t.Fatalf("ReleaseExecution: %v", err)
+	}
+
+	// 鍙栨秷浼樺厛锛氫笉鑳藉洖鍒?pending
+	if status := env.taskStatus(t, "task-1"); status != task.StatusCancelled {
+		t.Fatalf("expected cancelled, got %s", status)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 澶辫触璺緞
+// ---------------------------------------------------------------------------
+
+func TestFailExecution(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	if err := env.service.MarkRunning(ctx, claim.TaskID, claim.ExecutionID, tokenHash); err != nil {
+		t.Fatalf("MarkRunning: %v", err)
+	}
+	if err := env.service.FailExecution(
+		ctx, claim.TaskID, claim.ExecutionID, tokenHash, "timeout", "execution timed out",
+	); err != nil {
+		t.Fatalf("FailExecution: %v", err)
+	}
+
+	if status := env.taskStatus(t, "task-1"); status != task.StatusFailed {
+		t.Fatalf("expected failed, got %s", status)
+	}
+	if code := env.taskErrorCode(t, "task-1"); code != "timeout" {
+		t.Fatalf("expected error_code timeout, got %q", code)
+	}
+	if count := env.activeExecutionCount(t, "task-1"); count != 0 {
+		t.Fatalf("expected no active execution, got %d", count)
+	}
+}
+
+// 鏃犳晥杞崲蹇呴』琚姸鎬佹満鎷掔粷锛屼笖涓嶄骇鐢熷壇浣滅敤銆?func TestInvalidTransitionRollsBack(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	// claimed -> review 鏄潪娉曡浆鎹紙蹇呴』鍏?running锛?	err = env.service.CompleteExecution(
+		ctx, claim.TaskID, claim.ExecutionID, tokenHash, "skip running",
+	)
+	if !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition, got %v", err)
+	}
+
+	// 浜嬪姟蹇呴』鍥炴粴锛氫换鍔′粛鏄?claimed锛宔xecution 浠?active
+	if status := env.taskStatus(t, "task-1"); status != task.StatusClaimed {
+		t.Fatalf("expected claimed after rollback, got %s", status)
+	}
+	if status := env.executionStatus(t, claim.ExecutionID); status != execution.StatusActive {
+		t.Fatalf("expected execution still active after rollback, got %s", status)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 鍙栨秷
+// ---------------------------------------------------------------------------
+
+func TestCancelPendingTaskIsImmediate(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+
+	needsWorker, err := env.service.LockTaskForCancel(ctx, "task-1", "闇€姹傚彉鏇?)
+	if err != nil {
+		t.Fatalf("LockTaskForCancel: %v", err)
+	}
+	if needsWorker {
+		t.Fatal("pending task cancellation should not need worker cooperation")
+	}
+	if status := env.taskStatus(t, "task-1"); status != task.StatusCancelled {
+		t.Fatalf("expected cancelled, got %s", status)
+	}
+}
+
+func TestCancelRunningTaskNeedsWorker(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	if err := env.service.MarkRunning(ctx, claim.TaskID, claim.ExecutionID, tokenHash); err != nil {
+		t.Fatalf("MarkRunning: %v", err)
+	}
+
+	needsWorker, err := env.service.LockTaskForCancel(ctx, "task-1", "闇€姹傚彉鏇?)
+	if err != nil {
+		t.Fatalf("LockTaskForCancel: %v", err)
+	}
+	if !needsWorker {
+		t.Fatal("running task cancellation must ask the worker to stop")
+	}
+
+	// 鍙疆鏍囪锛岀姸鎬佷笉鍙橈紙绛?Worker 鍝嶅簲锛?	var cancelRequested int
+	if err := env.db.QueryRow(
+		`SELECT cancel_requested FROM tasks WHERE id='task-1'`).Scan(&cancelRequested); err != nil {
+		t.Fatalf("read cancel_requested: %v", err)
+	}
+	if cancelRequested != 1 {
+		t.Fatal("expected cancel_requested=1")
+	}
+	if status := env.taskStatus(t, "task-1"); status != task.StatusRunning {
+		t.Fatalf("expected status still running, got %s", status)
+	}
+}
+
+func TestCancelTerminalTaskIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET status='completed' WHERE id='task-1'`); err != nil {
+		t.Fatalf("set completed: %v", err)
+	}
+
+	_, err := env.service.LockTaskForCancel(ctx, "task-1", "澶繜浜?)
+	if !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition, got %v", err)
+	}
+}
+
+// 寮哄埗鍙栨秷锛氳秴杩囧闄愭湡浠嶆棤 Worker 纭銆?func TestForceCancelExpired(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	if err := env.service.MarkRunning(ctx, claim.TaskID, claim.ExecutionID, tokenHash); err != nil {
+		t.Fatalf("MarkRunning: %v", err)
+	}
+
+	// 鏍囪鍙栨秷锛屼絾鎶婃椂闂磋鎴愬緢涔呬互鍓嶏紙宸茶秴瀹介檺鏈燂級
+	longAgo := domain.FormatTime(time.Now().UTC().Add(-10 * time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested=1, cancel_requested_at=? WHERE id='task-1'`,
+		longAgo); err != nil {
+		t.Fatalf("set cancel_requested_at: %v", err)
+	}
+
+	forced, err := env.service.ForceCancelExpired(ctx, "task-1", 60)
+	if err != nil {
+		t.Fatalf("ForceCancelExpired: %v", err)
+	}
+	if !forced {
+		t.Fatal("expected force cancel to take effect")
+	}
+
+	if status := env.taskStatus(t, "task-1"); status != task.StatusCancelled {
+		t.Fatalf("expected cancelled, got %s", status)
+	}
+	// 蹇呴』鏍囪銆屾湭纭缁堟銆嶏紝璁╄繍缁寸煡閬?Worker 鍙兘杩樺湪璺?	if code := env.taskErrorCode(t, "task-1"); code != "cancel_not_acknowledged" {
+		t.Fatalf("expected cancel_not_acknowledged, got %q", code)
+	}
+	if count := env.activeExecutionCount(t, "task-1"); count != 0 {
+		t.Fatalf("expected no active execution, got %d", count)
+	}
+}
+
+func TestForceCancelRespectsGracePeriod(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	if err := env.service.MarkRunning(ctx, claim.TaskID, claim.ExecutionID, tokenHash); err != nil {
+		t.Fatalf("MarkRunning: %v", err)
+	}
+
+	// 鍒氳姹傚彇娑堬紝杩樻病鍒板闄愭湡
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested=1, cancel_requested_at=? WHERE id='task-1'`,
+		domain.NowText()); err != nil {
+		t.Fatalf("set cancel_requested_at: %v", err)
+	}
+
+	forced, err := env.service.ForceCancelExpired(ctx, "task-1", 600)
+	if err != nil {
+		t.Fatalf("ForceCancelExpired: %v", err)
+	}
+	if forced {
+		t.Fatal("must not force-cancel before the grace period elapses")
+	}
+	if status := env.taskStatus(t, "task-1"); status != task.StatusRunning {
+		t.Fatalf("expected still running, got %s", status)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 鏁版嵁搴撲笉鍙樺紡澶嶆牳
+// ---------------------------------------------------------------------------
+
+// 灏濊瘯璧伴潪姝ｅ父璺緞鍒堕€犱袱涓?active execution锛屾暟鎹簱蹇呴』鎸′綇銆?func TestDatabaseBlocksSecondActiveExecution(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	// 缁曡繃棰嗗煙鏈嶅姟锛岀洿鎺ユ彃绗簩涓?active
+	now := domain.NowText()
+	_, err = env.db.Exec(`
+		INSERT INTO task_executions
+			(id, task_id, attempt_no, agent_id, status, claim_token_hash,
+			 lease_expires_at, created_at, updated_at)
+		VALUES ('exec-rogue', 'task-1', 99, 'agent-2', 'active', 'rogue-hash', ?, ?, ?)`,
+		domain.FormatTime(time.Now().UTC().Add(time.Hour)), now, now)
+	if err == nil {
+		t.Fatal("database must block a second active execution")
+	}
+
+	// 浠嶇劧鍙湁涓€涓?active
+	if count := env.activeExecutionCount(t, "task-1"); count != 1 {
+		t.Fatalf("expected 1 active execution, got %d", count)
+	}
+	_ = claim
+}
+
+// ---------------------------------------------------------------------------
+// 浜嬩欢鏃跺簭
+// ---------------------------------------------------------------------------
+
+// 浜嬪姟鍥炴粴鏃朵笉鑳藉彂甯冧簨浠躲€?func TestNoEventPublishedOnFailedTransition(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	env.createTask(t, "task-1", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+
+	env.publisher.reset()
+
+	// 闈炴硶杞崲
+	err = env.service.CompleteExecution(ctx, claim.TaskID, claim.ExecutionID, tokenHash, "")
+	if !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition, got %v", err)
+	}
+
+	if events := env.publisher.snapshot(); len(events) != 0 {
+		t.Fatalf("no events should be published when the transaction rolls back, got %v", events)
+	}
+}
+
+========================================================================
+文件路径：internal/execution/worker_execution_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+// claimForWorker 棰嗗彇浠诲姟骞惰繑鍥炵粨鏋溿€?func claimForWorker(t *testing.T, env *testEnv, agentID string) *execution.ClaimResult {
+	t.Helper()
+	claim, err := env.service.Claim(context.Background(), agentID, nil)
+	if err != nil {
+		t.Fatalf("claim for %s: %v", agentID, err)
+	}
+	return claim
+}
+
+func expireLease(t *testing.T, env *testEnv, executionID string) {
+	t.Helper()
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(
+		`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`,
+		past, executionID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+}
+
+func TestWorkerExecutionOwnership(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-owner", 50, "")
+	claim := claimForWorker(t, env, "agent-1")
+	ctx := context.Background()
+
+	if err := env.service.WorkerMarkRunning(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken); err != nil {
+		t.Fatalf("owner mark running: %v", err)
+	}
+
+	// 鍏朵粬 Worker 涓€寰嬫寜涓嶅瓨鍦ㄥ鐞嗐€?	if _, err := env.service.WorkerRenewLease(
+		ctx, "agent-2", claim.ExecutionID, claim.ClaimToken); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("other worker renew = %v, want ErrNotFound", err)
+	}
+	// 鍚屼竴 Worker 鐨勯敊璇?Claim Token 涓嶈兘缁銆?	if _, err := env.service.WorkerRenewLease(
+		ctx, "agent-1", claim.ExecutionID, "ct_wrong"); !errors.Is(err, domain.ErrNotLeaseHolder) {
+		t.Errorf("wrong token renew = %v, want ErrNotLeaseHolder", err)
+	}
+	if err := env.service.WorkerCompleteExecution(
+		ctx, "agent-2", claim.ExecutionID, claim.ClaimToken, "theirs"); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("other worker complete = %v, want ErrNotFound", err)
+	}
+}
+
+func TestWorkerExpiredLeaseCannotRenew(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-expired", 50, "")
+	claim := claimForWorker(t, env, "agent-1")
+	expireLease(t, env, claim.ExecutionID)
+
+	if _, err := env.service.WorkerRenewLease(
+		context.Background(), "agent-1", claim.ExecutionID, claim.ClaimToken,
+	); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("expired renew = %v, want ErrLeaseExpired", err)
+	}
+	if err := env.service.WorkerCompleteExecution(
+		context.Background(), "agent-1", claim.ExecutionID, claim.ClaimToken, "late",
+	); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("expired complete = %v, want ErrLeaseExpired", err)
+	}
+}
+
+func TestWorkerOldExecutionCannotAffectNew(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-retry", 50, "")
+	ctx := context.Background()
+
+	first := claimForWorker(t, env, "agent-1")
+	expireLease(t, env, first.ExecutionID)
+	if _, err := env.service.ReclaimExpiredExecution(ctx, first.ExecutionID); err != nil {
+		t.Fatalf("reclaim first: %v", err)
+	}
+	if status := env.taskStatus(t, "task-retry"); status != task.StatusPending {
+		t.Fatalf("task after reclaim = %s, want pending", status)
+	}
+
+	second := claimForWorker(t, env, "agent-1")
+	if second.ExecutionID == first.ExecutionID {
+		t.Fatal("second claim reused execution id")
+	}
+	if err := env.service.WorkerMarkRunning(
+		ctx, "agent-1", second.ExecutionID, second.ClaimToken); err != nil {
+		t.Fatalf("mark second running: %v", err)
+	}
+	if err := env.service.WorkerCompleteExecution(
+		ctx, "agent-1", second.ExecutionID, second.ClaimToken, "second done"); err != nil {
+		t.Fatalf("complete second: %v", err)
+	}
+	if status := env.taskStatus(t, "task-retry"); status != task.StatusReview {
+		t.Fatalf("task after second complete = %s", status)
+	}
+
+	// 鏃ц疆娆＄殑 token 鍗充娇鏍煎紡姝ｇ‘涔熶笉鑳藉奖鍝嶆柊杞銆?	if err := env.service.WorkerCompleteExecution(
+		ctx, "agent-1", first.ExecutionID, first.ClaimToken, "stale"); !errors.Is(
+		err, domain.ErrExecutionEnded) {
+		t.Fatalf("stale complete = %v, want ErrExecutionEnded", err)
+	}
+	if status := env.taskStatus(t, "task-retry"); status != task.StatusReview {
+		t.Errorf("task after stale complete = %s, want review", status)
+	}
+}
+
+func TestWorkerCancelRequestedBlocksRenew(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-cancel", 50, "")
+	claim := claimForWorker(t, env, "agent-1")
+	ctx := context.Background()
+
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, claim.TaskID); err != nil {
+		t.Fatalf("request cancel: %v", err)
+	}
+	if _, err := env.service.WorkerRenewLease(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+	); !errors.Is(err, domain.ErrCancelRequested) {
+		t.Fatalf("cancelled renew = %v, want ErrCancelRequested", err)
+	}
+	if err := env.service.WorkerCompleteExecution(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "done"); err != nil {
+		t.Fatalf("complete after cancel: %v", err)
+	}
+	if status := env.taskStatus(t, "task-cancel"); status != task.StatusCancelled {
+		t.Errorf("task after cancelled complete = %s, want cancelled", status)
+	}
+}
+
+func TestWorkerCompleteAndFailConcurrent(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-complete-fail", 50, "")
+	claim := claimForWorker(t, env, "agent-1")
+	ctx := context.Background()
+	if err := env.service.WorkerMarkRunning(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+
+	var waitGroup sync.WaitGroup
+	var completeErr, failErr error
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		completeErr = env.service.WorkerCompleteExecution(
+			ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "done")
+	}()
+	go func() {
+		defer waitGroup.Done()
+		failErr = env.service.WorkerFailExecution(
+			ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "worker_error", "boom")
+	}()
+	waitGroup.Wait()
+
+	successes := 0
+	for _, err := range []error{completeErr, failErr} {
+		if err == nil {
+			successes++
+		} else if !errors.Is(err, domain.ErrExecutionEnded) {
+			t.Errorf("concurrent end = %v, want ErrExecutionEnded", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("successful ends = %d, want 1", successes)
+	}
+	status := env.taskStatus(t, "task-complete-fail")
+	if status != task.StatusReview && status != task.StatusFailed {
+		t.Errorf("task status = %s", status)
+	}
+}
+
+func TestWorkerReleaseAndReclaimConcurrent(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-release-reclaim", 50, "")
+	claim := claimForWorker(t, env, "agent-1")
+	expireLease(t, env, claim.ExecutionID)
+	ctx := context.Background()
+
+	var waitGroup sync.WaitGroup
+	var releaseErr, reclaimErr error
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		releaseErr = env.service.WorkerReleaseExecution(
+			ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, "worker_release")
+	}()
+	go func() {
+		defer waitGroup.Done()
+		_, reclaimErr = env.service.ReclaimExpiredExecution(ctx, claim.ExecutionID)
+	}()
+	waitGroup.Wait()
+
+	for _, err := range []error{releaseErr, reclaimErr} {
+		if err != nil && !errors.Is(err, domain.ErrLeaseExpired) &&
+			!errors.Is(err, domain.ErrExecutionEnded) {
+			t.Errorf("release/reclaim = %v", err)
+		}
+	}
+
+	var active int
+	if err := env.db.QueryRow(`
+		SELECT COUNT(*) FROM task_executions
+		 WHERE task_id = ? AND status = 'active'`, claim.TaskID).Scan(&active); err != nil {
+		t.Fatalf("count active: %v", err)
+	}
+	if active != 0 {
+		t.Errorf("active executions = %d, want 0", active)
+	}
+	if status := env.taskStatus(t, "task-release-reclaim"); status != task.StatusPending {
+		t.Errorf("task status = %s, want pending", status)
+	}
+}
+
+func TestWorkerRenewAndReclaimConcurrent(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-renew-reclaim", 50, "")
+	claim := claimForWorker(t, env, "agent-1")
+	ctx := context.Background()
+
+	// 璁╃绾﹀垰濂藉浜庤繃鏈熻竟鐣岋細鍏堣繃鏈燂紝鍐嶅苟鍙戠画绉熶笌鍥炴敹銆?	expireLease(t, env, claim.ExecutionID)
+
+	var waitGroup sync.WaitGroup
+	var renewErr, reclaimErr error
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		_, renewErr = env.service.WorkerRenewLease(
+			ctx, "agent-1", claim.ExecutionID, claim.ClaimToken)
+	}()
+	go func() {
+		defer waitGroup.Done()
+		_, reclaimErr = env.service.ReclaimExpiredExecution(ctx, claim.ExecutionID)
+	}()
+	waitGroup.Wait()
+
+	if renewErr != nil && !errors.Is(renewErr, domain.ErrLeaseExpired) &&
+		!errors.Is(renewErr, domain.ErrExecutionEnded) {
+		t.Errorf("renew = %v", renewErr)
+	}
+	if reclaimErr != nil {
+		t.Errorf("reclaim = %v", reclaimErr)
+	}
+}
+
+========================================================================
+文件路径：internal/execution/worker_report_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
+)
+
+// claimedForReport 鍒涘缓涓€涓换鍔″苟棰嗗彇锛岃繑鍥?Claim 缁撴灉銆?func claimedForReport(t *testing.T, env *testEnv, taskID string) *execution.ClaimResult {
+	t.Helper()
+	env.createTask(t, taskID, 50, "")
+	return claimForWorker(t, env, "agent-1")
+}
+
+func TestAppendWorkerLogs(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-logs")
+	ctx := context.Background()
+
+	result, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		[]execution.WorkerLogEntry{
+			{ClientEventID: "log-1", Level: "info", Content: "寮€濮嬪垎鏋愰」鐩粨鏋?},
+			{ClientEventID: "log-2", Level: "error", Content: "娴嬭瘯澶辫触"},
+		})
+	if err != nil {
+		t.Fatalf("append logs: %v", err)
+	}
+	if result.Accepted != 2 || result.Ignored != 0 || result.FirstSeq != 1 || result.LastSeq != 2 {
+		t.Fatalf("append result = %+v", result)
+	}
+
+	rows, err := env.db.Query(`
+		SELECT task_id, seq, level, source, content
+		  FROM task_logs WHERE execution_id = ? ORDER BY seq`, claim.ExecutionID)
+	if err != nil {
+		t.Fatalf("query logs: %v", err)
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var taskID, level, source, content string
+		var seq int
+		if err := rows.Scan(&taskID, &seq, &level, &source, &content); err != nil {
+			t.Fatalf("scan log: %v", err)
+		}
+		count++
+		if taskID != claim.TaskID {
+			t.Errorf("log task_id = %q, want %q", taskID, claim.TaskID)
+		}
+		if source != "worker" {
+			t.Errorf("source = %q, want worker", source)
+		}
+		if seq != count {
+			t.Errorf("seq = %d, want %d", seq, count)
+		}
+	}
+	if count != 2 {
+		t.Errorf("log count = %d, want 2", count)
+	}
+}
+
+func TestAppendWorkerLogsRedactsContent(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-redact")
+	ctx := context.Background()
+
+	secret := "ct_abcdefghijklmnop sk-abcdefghijklmnop agent_abcdefghijklmnop"
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		[]execution.WorkerLogEntry{
+			{ClientEventID: "secret-1", Level: "info", Content: secret},
+		}); err != nil {
+		t.Fatalf("append redacted log: %v", err)
+	}
+
+	var content string
+	if err := env.db.QueryRow(
+		`SELECT content FROM task_logs WHERE execution_id = ?`, claim.ExecutionID).
+		Scan(&content); err != nil {
+		t.Fatalf("read log content: %v", err)
+	}
+	for _, raw := range []string{
+		"ct_abcdefghijklmnop", "sk-abcdefghijklmnop", "agent_abcdefghijklmnop",
+	} {
+		if strings.Contains(content, raw) {
+			t.Errorf("stored content contains raw secret %q: %s", raw, content)
+		}
+	}
+}
+
+func TestAppendWorkerLogsIdempotency(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-log-idem")
+	ctx := context.Background()
+
+	entry := execution.WorkerLogEntry{
+		ClientEventID: "event-1", Level: "info", Content: "first",
+	}
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		[]execution.WorkerLogEntry{entry}); err != nil {
+		t.Fatalf("first append: %v", err)
+	}
+
+	duplicate, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		[]execution.WorkerLogEntry{entry})
+	if err != nil {
+		t.Fatalf("duplicate append: %v", err)
+	}
+	if duplicate.Accepted != 0 || duplicate.Ignored != 1 {
+		t.Errorf("duplicate result = %+v", duplicate)
+	}
+
+	// 鍚?ID銆佷笉鍚屽唴瀹?鈫?鍐茬獊锛涙暣鎵瑰洖婊氾紙鍓嶄竴鏉℃柊浜嬩欢涔熶笉搴斿啓鍏ワ級銆?	conflicting := []execution.WorkerLogEntry{
+		{ClientEventID: "event-2", Level: "info", Content: "should roll back"},
+		{ClientEventID: "event-1", Level: "info", Content: "changed"},
+	}
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		conflicting); !errors.Is(err, execution.ErrIdempotencyConflict) {
+		t.Fatalf("conflicting append = %v, want ErrIdempotencyConflict", err)
+	}
+	var count int
+	if err := env.db.QueryRow(
+		`SELECT COUNT(*) FROM task_logs WHERE execution_id = ?`, claim.ExecutionID).
+		Scan(&count); err != nil {
+		t.Fatalf("count logs: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("log count after conflict = %d, want 1", count)
+	}
+
+	// 鍙︿竴涓?execution 鍙互澶嶇敤鍚屼竴涓?client_event_id銆?	second := claimedForReport(t, env, "task-log-idem-2")
+	other, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", second.ExecutionID, second.ClaimToken,
+		[]execution.WorkerLogEntry{entry})
+	if err != nil {
+		t.Fatalf("append same id in other execution: %v", err)
+	}
+	if other.Accepted != 1 {
+		t.Errorf("other execution accepted = %d, want 1", other.Accepted)
+	}
+}
+
+func TestAppendWorkerLogsValidation(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-log-validate")
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		entries []execution.WorkerLogEntry
+	}{
+		{name: "empty", entries: nil},
+		{
+			name: "too many",
+			entries: func() []execution.WorkerLogEntry {
+				entries := make([]execution.WorkerLogEntry, execution.MaxWorkerLogBatch+1)
+				for index := range entries {
+					entries[index] = execution.WorkerLogEntry{
+						ClientEventID: "id-" + strings.Repeat("x", index%3+1),
+						Level:         "info",
+						Content:       "content",
+					}
+				}
+				return entries
+			}(),
+		},
+		{name: "bad level", entries: []execution.WorkerLogEntry{
+			{ClientEventID: "bad-level", Level: "trace", Content: "x"},
+		}},
+		{name: "empty content", entries: []execution.WorkerLogEntry{
+			{ClientEventID: "empty-content", Level: "info", Content: "   "},
+		}},
+		{name: "missing event id", entries: []execution.WorkerLogEntry{
+			{Level: "info", Content: "x"},
+		}},
+		{name: "too long", entries: []execution.WorkerLogEntry{{
+			ClientEventID: "long-content",
+			Level:         "info",
+			Content:       strings.Repeat("涓?, execution.MaxLogContentRunes+1),
+		}}},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, err := env.service.AppendWorkerLogs(
+				ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, testCase.entries)
+			if !errors.Is(err, execution.ErrInvalidReport) {
+				t.Fatalf("%s append = %v, want ErrInvalidReport", testCase.name, err)
+			}
+		})
+	}
+}
+
+func TestAppendWorkerLogsAuthorization(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-log-auth")
+	ctx := context.Background()
+	entry := []execution.WorkerLogEntry{
+		{ClientEventID: "auth-1", Level: "info", Content: "x"},
+	}
+
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-2", claim.ExecutionID, claim.ClaimToken, entry); !errors.Is(
+		err, domain.ErrNotFound) {
+		t.Errorf("other worker = %v, want ErrNotFound", err)
+	}
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", claim.ExecutionID, "ct_wrong", entry); !errors.Is(
+		err, domain.ErrNotLeaseHolder) {
+		t.Errorf("wrong token = %v, want ErrNotLeaseHolder", err)
+	}
+
+	expireLease(t, env, claim.ExecutionID)
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, entry); !errors.Is(
+		err, domain.ErrLeaseExpired) {
+		t.Errorf("expired lease = %v, want ErrLeaseExpired", err)
+	}
+
+	second := claimedForReport(t, env, "task-log-auth-2")
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, second.TaskID); err != nil {
+		t.Fatalf("request cancel: %v", err)
+	}
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", second.ExecutionID, second.ClaimToken, entry); !errors.Is(
+		err, domain.ErrCancelRequested) {
+		t.Errorf("cancelled task = %v, want ErrCancelRequested", err)
+	}
+
+	third := claimedForReport(t, env, "task-log-auth-3")
+	if err := env.service.WorkerMarkRunning(
+		ctx, "agent-1", third.ExecutionID, third.ClaimToken); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	if err := env.service.WorkerCompleteExecution(
+		ctx, "agent-1", third.ExecutionID, third.ClaimToken, "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if _, err := env.service.AppendWorkerLogs(
+		ctx, "agent-1", third.ExecutionID, third.ClaimToken, entry); !errors.Is(
+		err, domain.ErrExecutionEnded) {
+		t.Errorf("ended execution = %v, want ErrExecutionEnded", err)
+	}
+}
+
+func TestAppendWorkerLogsConcurrent(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-log-concurrent")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const goroutines = 4
+	const perGoroutine = 10
+	var waitGroup sync.WaitGroup
+	errs := make([]error, goroutines)
+	for index := 0; index < goroutines; index++ {
+		waitGroup.Add(1)
+		go func(slot int) {
+			defer waitGroup.Done()
+			entries := make([]execution.WorkerLogEntry, perGoroutine)
+			for offset := range entries {
+				entries[offset] = execution.WorkerLogEntry{
+					ClientEventID: "concurrent-" + strconv.Itoa(slot) + "-" + strconv.Itoa(offset),
+					Level:         "info",
+					Content:       "line",
+				}
+			}
+			_, errs[slot] = env.service.AppendWorkerLogs(
+				ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, entries)
+		}(index)
+	}
+	waitGroup.Wait()
+
+	for index, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent append %d: %v", index, err)
+		}
+	}
+
+	var count, distinct, minSeq, maxSeq int
+	if err := env.db.QueryRow(`
+		SELECT COUNT(*), COUNT(DISTINCT seq), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0)
+		  FROM task_logs WHERE execution_id = ?`,
+		claim.ExecutionID).Scan(&count, &distinct, &minSeq, &maxSeq); err != nil {
+		t.Fatalf("count concurrent logs: %v", err)
+	}
+	if count != goroutines*perGoroutine || distinct != count {
+		t.Errorf("count = %d, distinct seq = %d", count, distinct)
+	}
+	if minSeq != 1 || maxSeq != count {
+		t.Errorf("seq range = %d..%d, want 1..%d", minSeq, maxSeq, count)
+	}
+}
+
+func TestUpsertWorkerStepLifecycle(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-steps")
+	ctx := context.Background()
+
+	created, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{StepIndex: 1, StepName: "鍒嗘瀽椤圭洰", Status: "running"})
+	if err != nil {
+		t.Fatalf("create step: %v", err)
+	}
+	if !created.Created || created.StartedAt == nil || created.FinishedAt != nil {
+		t.Fatalf("created step = %+v", created)
+	}
+	startedAt := created.StartedAt
+
+	completed, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{
+			StepIndex: 1, StepName: "鍒嗘瀽椤圭洰", Status: "completed", Result: "done",
+		})
+	if err != nil {
+		t.Fatalf("complete step: %v", err)
+	}
+	if completed.Created || completed.FinishedAt == nil {
+		t.Fatalf("completed step = %+v", completed)
+	}
+	if completed.StartedAt == nil || !completed.StartedAt.Equal(*startedAt) {
+		t.Errorf("started_at changed: %v -> %v", startedAt, completed.StartedAt)
+	}
+
+	if _, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{
+			StepIndex: 1, StepName: "鍒嗘瀽椤圭洰", Status: "completed", Result: "again",
+		}); !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("terminal update = %v, want ErrInvalidTransition", err)
+	}
+
+	second, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{StepIndex: 2, StepName: "娴嬭瘯", Status: "running"})
+	if err != nil {
+		t.Fatalf("create second step: %v", err)
+	}
+	if second.StartedAt == nil {
+		t.Fatal("running step has no started_at")
+	}
+	if _, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{StepIndex: 2, StepName: "娴嬭瘯", Status: "pending"}); !errors.Is(
+		err, domain.ErrInvalidTransition) {
+		t.Fatalf("status regression = %v, want ErrInvalidTransition", err)
+	}
+	if _, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{StepIndex: 2, StepName: "鏀瑰悕", Status: "running"}); !errors.Is(
+		err, domain.ErrInvalidTransition) {
+		t.Fatalf("rename = %v, want ErrInvalidTransition", err)
+	}
+
+	terminal, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{
+			StepIndex: 3, StepName: "涓€姝ュ畬鎴?, Status: "completed", Result: "ok",
+		})
+	if err != nil {
+		t.Fatalf("create terminal step: %v", err)
+	}
+	if !terminal.Created || terminal.FinishedAt == nil {
+		t.Errorf("terminal creation = %+v", terminal)
+	}
+
+	pending, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerStepUpdate{StepIndex: 4, StepName: "寰呭紑濮?, Status: "pending"})
+	if err != nil {
+		t.Fatalf("create pending step: %v", err)
+	}
+	if pending.StartedAt != nil || pending.FinishedAt != nil {
+		t.Errorf("pending step timestamps = %+v", pending)
+	}
+}
+
+func TestUpsertWorkerStepValidationAndAuthorization(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-step-errors")
+	ctx := context.Background()
+
+	invalid := []execution.WorkerStepUpdate{
+		{StepIndex: 0, StepName: "hub", Status: "running"},
+		{StepIndex: 1, StepName: "x", Status: "done"},
+		{StepIndex: 1, StepName: "", Status: "running"},
+		{StepIndex: 1, StepName: strings.Repeat("n", execution.MaxStepNameRunes+1), Status: "running"},
+		{StepIndex: 1, StepName: "x", Status: "running",
+			Result: strings.Repeat("r", execution.MaxStepResultRunes+1)},
+	}
+	for index, update := range invalid {
+		if _, err := env.service.UpsertWorkerStep(
+			ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, update); !errors.Is(
+			err, execution.ErrInvalidReport) {
+			t.Errorf("invalid step %d = %v, want ErrInvalidReport", index, err)
+		}
+	}
+
+	valid := execution.WorkerStepUpdate{StepIndex: 1, StepName: "姝ラ", Status: "running"}
+	if _, err := env.service.UpsertWorkerStep(
+		ctx, "agent-2", claim.ExecutionID, claim.ClaimToken, valid); !errors.Is(
+		err, domain.ErrNotFound) {
+		t.Errorf("other worker step = %v, want ErrNotFound", err)
+	}
+	if _, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, "ct_wrong", valid); !errors.Is(
+		err, domain.ErrNotLeaseHolder) {
+		t.Errorf("wrong token step = %v, want ErrNotLeaseHolder", err)
+	}
+
+	expireLease(t, env, claim.ExecutionID)
+	if _, err := env.service.UpsertWorkerStep(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, valid); !errors.Is(
+		err, domain.ErrLeaseExpired) {
+		t.Errorf("expired step = %v, want ErrLeaseExpired", err)
+	}
+}
+
+func TestRecordWorkerCommand(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-commands")
+	ctx := context.Background()
+	startedAt := time.Now().UTC().Add(-2 * time.Second)
+	finishedAt := startedAt.Add(time.Second)
+	exitCode := 0
+
+	report := execution.WorkerCommandReport{
+		ClientEventID: "cmd-1",
+		Tool:          "shell",
+		Command:       "go test ./... ct_abcdefghijklmnop",
+		OutputExcerpt: "ok sk-abcdefghijklmnop",
+		ExitCode:      &exitCode,
+		StartedAt:     &startedAt,
+		FinishedAt:    &finishedAt,
+	}
+	first, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, report)
+	if err != nil {
+		t.Fatalf("record command: %v", err)
+	}
+	if !first.Created || first.CommandSeq != 1 {
+		t.Fatalf("first command = %+v", first)
+	}
+
+	var taskID, command, output, workingDirectory, decision string
+	var approvalID sql.NullString
+	var storedExit sql.NullInt64
+	if err := env.db.QueryRow(`
+		SELECT task_id, command, output_excerpt, working_directory, decision,
+		       approval_id, exit_code
+		  FROM task_commands WHERE execution_id = ?`, claim.ExecutionID).
+		Scan(&taskID, &command, &output, &workingDirectory, &decision, &approvalID, &storedExit); err != nil {
+		t.Fatalf("read command: %v", err)
+	}
+	if taskID != claim.TaskID {
+		t.Errorf("task_id = %q", taskID)
+	}
+	if workingDirectory != "" {
+		t.Errorf("working_directory = %q, want empty", workingDirectory)
+	}
+	if approvalID.Valid {
+		t.Errorf("approval_id = %q, want NULL", approvalID.String)
+	}
+	if decision != "allowed" {
+		t.Errorf("decision = %q, want allowed", decision)
+	}
+	if !storedExit.Valid || storedExit.Int64 != 0 {
+		t.Errorf("exit_code = %+v, want 0", storedExit)
+	}
+	for _, raw := range []string{"ct_abcdefghijklmnop", "sk-abcdefghijklmnop"} {
+		if strings.Contains(command, raw) || strings.Contains(output, raw) {
+			t.Errorf("command/output not redacted: %q / %q", command, output)
+		}
+	}
+
+	duplicate, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, report)
+	if err != nil {
+		t.Fatalf("duplicate command: %v", err)
+	}
+	if duplicate.Created || duplicate.CommandSeq != first.CommandSeq {
+		t.Errorf("duplicate command = %+v", duplicate)
+	}
+
+	changed := report
+	changed.OutputExcerpt = "different"
+	if _, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, changed); !errors.Is(
+		err, execution.ErrIdempotencyConflict) {
+		t.Fatalf("changed command = %v, want ErrIdempotencyConflict", err)
+	}
+
+	second := report
+	second.ClientEventID = "cmd-2"
+	second.ExitCode = nil
+	secondResult, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, second)
+	if err != nil {
+		t.Fatalf("second command: %v", err)
+	}
+	if secondResult.CommandSeq != 2 || !secondResult.Created {
+		t.Errorf("second command = %+v", secondResult)
+	}
+
+	// 鍙︿竴涓?execution 鍙互澶嶇敤鍚屼竴涓?client_event_id銆?	otherClaim := claimedForReport(t, env, "task-commands-2")
+	otherResult, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", otherClaim.ExecutionID, otherClaim.ClaimToken, report)
+	if err != nil {
+		t.Fatalf("same id in other execution: %v", err)
+	}
+	if !otherResult.Created || otherResult.CommandSeq != 1 {
+		t.Errorf("other execution command = %+v", otherResult)
+	}
+}
+
+func TestRecordWorkerCommandValidation(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-command-errors")
+	ctx := context.Background()
+
+	tooLongCommand := strings.Repeat("c", execution.MaxCommandRunes+1)
+	tooLongOutput := strings.Repeat("o", execution.MaxCommandOutputRunes+1)
+	invalids := []execution.WorkerCommandReport{
+		{ClientEventID: "", Tool: "shell", Command: "x"},
+		{ClientEventID: "id-1", Tool: "", Command: "x"},
+		{ClientEventID: "id-2", Tool: "shell", Command: "  "},
+		{ClientEventID: "id-3", Tool: "shell", Command: tooLongCommand},
+		{ClientEventID: "id-4", Tool: "shell", Command: "x", OutputExcerpt: tooLongOutput},
+		{ClientEventID: "id-5", Tool: "shell", Command: "x", ExitCode: intPointer(999)},
+	}
+	for index, report := range invalids {
+		if _, err := env.service.RecordWorkerCommand(
+			ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, report); !errors.Is(
+			err, execution.ErrInvalidReport) {
+			t.Errorf("invalid command %d = %v, want ErrInvalidReport", index, err)
+		}
+	}
+
+	startedAt := time.Now().UTC()
+	finishedAt := startedAt.Add(-time.Minute)
+	if _, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+		execution.WorkerCommandReport{
+			ClientEventID: "time-order", Tool: "shell", Command: "x",
+			StartedAt: &startedAt, FinishedAt: &finishedAt,
+		}); !errors.Is(err, execution.ErrInvalidReport) {
+		t.Errorf("reversed timestamps = %v, want ErrInvalidReport", err)
+	}
+}
+
+func TestRecordWorkerCommandAuthorization(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-command-auth")
+	ctx := context.Background()
+	report := execution.WorkerCommandReport{
+		ClientEventID: "auth-cmd", Tool: "shell", Command: "go build ./...",
+	}
+
+	if _, err := env.service.RecordWorkerCommand(
+		ctx, "agent-2", claim.ExecutionID, claim.ClaimToken, report); !errors.Is(
+		err, domain.ErrNotFound) {
+		t.Errorf("other worker = %v, want ErrNotFound", err)
+	}
+	if _, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", claim.ExecutionID, "ct_wrong", report); !errors.Is(
+		err, domain.ErrNotLeaseHolder) {
+		t.Errorf("wrong token = %v, want ErrNotLeaseHolder", err)
+	}
+
+	expireLease(t, env, claim.ExecutionID)
+	if _, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", claim.ExecutionID, claim.ClaimToken, report); !errors.Is(
+		err, domain.ErrLeaseExpired) {
+		t.Errorf("expired lease = %v, want ErrLeaseExpired", err)
+	}
+
+	second := claimedForReport(t, env, "task-command-auth-2")
+	if _, err := env.db.Exec(
+		`UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, second.TaskID); err != nil {
+		t.Fatalf("request cancel: %v", err)
+	}
+	if _, err := env.service.RecordWorkerCommand(
+		ctx, "agent-1", second.ExecutionID, second.ClaimToken, report); !errors.Is(
+		err, domain.ErrCancelRequested) {
+		t.Errorf("cancelled task = %v, want ErrCancelRequested", err)
+	}
+}
+
+func TestRecordWorkerCommandConcurrent(t *testing.T) {
+	env := newTestEnv(t)
+	claim := claimedForReport(t, env, "task-command-concurrent")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const goroutines = 8
+	var waitGroup sync.WaitGroup
+	errs := make([]error, goroutines)
+	for index := 0; index < goroutines; index++ {
+		waitGroup.Add(1)
+		go func(slot int) {
+			defer waitGroup.Done()
+			_, errs[slot] = env.service.RecordWorkerCommand(
+				ctx, "agent-1", claim.ExecutionID, claim.ClaimToken,
+				execution.WorkerCommandReport{
+					ClientEventID: "concurrent-cmd-" + strconv.Itoa(slot),
+					Tool:          "shell",
+					Command:       "echo " + strconv.Itoa(slot),
+				})
+		}(index)
+	}
+	waitGroup.Wait()
+	for index, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent command %d: %v", index, err)
+		}
+	}
+
+	var count, distinct int
+	if err := env.db.QueryRow(`
+		SELECT COUNT(*), COUNT(DISTINCT command_seq) FROM task_commands
+		 WHERE execution_id = ?`, claim.ExecutionID).Scan(&count, &distinct); err != nil {
+		t.Fatalf("count commands: %v", err)
+	}
+	if count != goroutines || distinct != count {
+		t.Errorf("count = %d, distinct command_seq = %d", count, distinct)
+	}
+}
+
+func intPointer(value int) *int {
+	return &value
+}
+
+========================================================================
+文件路径：internal/execution/execution_scope_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
+)
+
+// newClaimedExecution 鍒涘缓浠诲姟骞堕鍙栵紝杩斿洖浠诲姟涓?execution ID銆?func (env *testEnv) newClaimedExecution(
+	t *testing.T, projectID, agentID, title string,
+) (taskID, executionID string) {
+	t.Helper()
+	created := env.createTaskForProject(t, projectID, title)
+	claim, err := env.service.Claim(context.Background(), agentID, nil)
+	if err != nil {
+		t.Fatalf("claim task %s: %v", title, err)
+	}
+	if claim.TaskID != created.TaskID {
+		t.Fatalf("claimed %s, want %s", claim.TaskID, created.TaskID)
+	}
+	return created.TaskID, claim.ExecutionID
+}
+
+func TestVerifyExecutionScopeSucceeds(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "scope-task")
+
+	scope, err := env.service.VerifyExecutionScope(ctx, env.projectID, taskID, executionID)
+	if err != nil {
+		t.Fatalf("VerifyExecutionScope: %v", err)
+	}
+	if scope.ProjectID != env.projectID || scope.TaskID != taskID ||
+		scope.ExecutionID != executionID {
+		t.Errorf("unexpected scope: %+v", scope)
+	}
+}
+
+func TestVerifyExecutionScopeProjectAndTaskErrors(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "scope-task")
+
+	// 椤圭洰涓嶅瓨鍦?	if _, err := env.service.VerifyExecutionScope(
+		ctx, "missing-project", taskID, executionID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing project = %v, want domain.ErrNotFound", err)
+	}
+
+	// 浠诲姟涓嶅瓨鍦?	if _, err := env.service.VerifyExecutionScope(
+		ctx, env.projectID, "missing-task", executionID); !errors.Is(err, execution.ErrTaskNotFound) {
+		t.Fatalf("missing task = %v, want ErrTaskNotFound", err)
+	}
+
+	// 浠诲姟灞炰簬鍏朵粬椤圭洰锛氱浜屽眰灏卞簲澶辫触锛屼笖涓嶈繘鍏?execution 妫€鏌?	if err := env.service.CreateProject(ctx, "other-project", "other",
+		"F:/other", "f:/other"); err != nil {
+		t.Fatalf("create other project: %v", err)
+	}
+	otherTask := env.createTaskForProject(t, "other-project", "other-task")
+	if _, err := env.service.VerifyExecutionScope(
+		ctx, env.projectID, otherTask.TaskID, executionID); !errors.Is(err, execution.ErrTaskNotFound) {
+		t.Fatalf("cross-project task = %v, want ErrTaskNotFound", err)
+	}
+}
+
+func TestVerifyExecutionScopeExecutionErrors(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "first-task")
+
+	if _, err := env.service.VerifyExecutionScope(
+		ctx, env.projectID, taskID, "missing-execution"); !errors.Is(err, execution.ErrExecutionNotFound) {
+		t.Fatalf("missing execution = %v, want ErrExecutionNotFound", err)
+	}
+
+	// 鍙︿竴涓」鐩笅鐨勪换鍔′笌 execution锛歱roject/task 鏍￠獙閫氳繃锛宔xecution 涓嶅尮閰?	if err := env.service.CreateProject(ctx, "other-project", "other",
+		"F:/other", "f:/other"); err != nil {
+		t.Fatalf("create other project: %v", err)
+	}
+	otherTaskID, otherExecutionID := env.newClaimedExecution(
+		t, "other-project", "agent-2", "other-task")
+
+	if _, err := env.service.VerifyExecutionScope(
+		ctx, "other-project", otherTaskID, executionID); !errors.Is(err, execution.ErrExecutionNotFound) {
+		t.Fatalf("foreign execution = %v, want ErrExecutionNotFound", err)
+	}
+
+	// 浣跨敤鐪熷疄瀛樺湪浣嗗綊灞為敊璇殑鍥涘厓缁?	if _, err := env.service.VerifyExecutionScope(
+		ctx, env.projectID, taskID, otherExecutionID); !errors.Is(err, execution.ErrExecutionNotFound) {
+		t.Fatalf("cross-task execution = %v, want ErrExecutionNotFound", err)
+	}
+}
+
+// Tx 绾ф柟娉曞繀椤昏兘鍦ㄥ悓涓€涓彧璇讳簨鍔￠噷缁х画璇诲彇璧勬簮銆?func TestVerifyExecutionScopeTxSharesTransaction(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "tx-task")
+
+	tx, err := database.ReadTx(ctx, env.db)
+	if err != nil {
+		t.Fatalf("begin read transaction: %v", err)
+	}
+	defer tx.Rollback()
+
+	scope, err := env.service.VerifyExecutionScopeTx(
+		ctx, tx, env.projectID, taskID, executionID)
+	if err != nil {
+		t.Fatalf("VerifyExecutionScopeTx: %v", err)
+	}
+	if scope.ExecutionID != executionID {
+		t.Errorf("scope = %+v", scope)
+	}
+
+	// 鍚屼竴涓?tx 鍐呯户缁煡璇紝璇佹槑鏍￠獙涓庤祫婧愯鍙栧彲浠ュ叡浜揩鐓?	var status string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT status FROM task_executions WHERE id = ?`, executionID).Scan(&status); err != nil {
+		t.Fatalf("read execution in same tx: %v", err)
+	}
+	if status != "active" {
+		t.Errorf("execution status = %q, want active", status)
+	}
+
+	// nil tx 蹇呴』鏄惧紡鎶ラ敊锛岃€屼笉鏄伔鍋烽€€鍥炶繛鎺ユ睜
+	if _, err := env.service.VerifyExecutionScopeTx(
+		ctx, nil, env.projectID, taskID, executionID); err == nil {
+		t.Fatal("nil transaction must be rejected")
+	}
+}
+
+// 褰掑睘鏍￠獙鏄彧璇荤殑锛氫笉鏀瑰彉浠诲姟/鎵ц杞鐨勪换浣曞瓧娈点€?func TestVerifyExecutionScopeIsReadOnly(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "readonly-task")
+
+	snapshot := func() string {
+		var taskSnapshot, executionSnapshot string
+		if err := env.db.QueryRow(
+			`SELECT status || '|' || updated_at || '|' || attempt_count
+			   FROM tasks WHERE id = ?`, taskID).Scan(&taskSnapshot); err != nil {
+			t.Fatalf("read task snapshot: %v", err)
+		}
+		if err := env.db.QueryRow(
+			`SELECT status || '|' || updated_at || '|' || lease_expires_at
+			   FROM task_executions WHERE id = ?`, executionID).Scan(&executionSnapshot); err != nil {
+			t.Fatalf("read execution snapshot: %v", err)
+		}
+		return taskSnapshot + "//" + executionSnapshot
+	}
+
+	before := snapshot()
+	for index := 0; index < 3; index++ {
+		if _, err := env.service.VerifyExecutionScope(
+			ctx, env.projectID, taskID, executionID); err != nil {
+			t.Fatalf("verify %d: %v", index, err)
+		}
+	}
+	if after := snapshot(); after != before {
+		t.Errorf("verification modified data:\n before=%q\n after =%q", before, after)
+	}
+}
+
+func TestVerifyExecutionScopeConcurrent(t *testing.T) {
+	env := newTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "concurrent-scope")
+
+	const goroutines = 8
+	var waitGroup sync.WaitGroup
+	verificationErrors := make([]error, goroutines)
+	for index := 0; index < goroutines; index++ {
+		waitGroup.Add(1)
+		go func(slot int) {
+			defer waitGroup.Done()
+			_, verificationErrors[slot] = env.service.VerifyExecutionScope(
+				ctx, env.projectID, taskID, executionID)
+		}(index)
+	}
+	waitGroup.Wait()
+
+	for index, err := range verificationErrors {
+		if err != nil {
+			t.Fatalf("concurrent verify %d: %v", index, err)
+		}
+	}
+}
+
+========================================================================
+文件路径：internal/execution/claim_project_status_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/database"
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+)
+
+// setProjectStatus 鐩存帴鏀瑰簱妯℃嫙椤圭洰鐘舵€佸彉鍖栥€?// 褰掓。/鏆傚仠鐨勪笟鍔″叆鍙ｅ湪 project 鍖咃紝杩欓噷鍙獙璇?execution 鐨勯鍙栭殧绂汇€?func (env *testEnv) setProjectStatus(t *testing.T, projectID, status string) {
+	t.Helper()
+	if _, err := env.db.Exec(
+		`UPDATE projects SET status = ? WHERE id = ?`, status, projectID); err != nil {
+		t.Fatalf("set project %s status %s: %v", projectID, status, err)
+	}
+}
+
+func (env *testEnv) createProject(t *testing.T, projectID string) {
+	t.Helper()
+	now := domain.NowText()
+	rootPath := "D:/" + projectID
+	_, err := env.db.Exec(`
+		INSERT INTO projects (id, name, root_path, root_path_key, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		projectID, projectID, rootPath, strings.ToLower(rootPath), now, now)
+	if err != nil {
+		t.Fatalf("create project %s: %v", projectID, err)
+	}
+}
+
+func (env *testEnv) createTaskInProject(
+	t *testing.T, taskID, projectID string, priority int, model string,
+) {
+	t.Helper()
+	now := domain.NowText()
+	_, err := env.db.Exec(`
+		INSERT INTO tasks (id, project_id, title, description, priority, model,
+		                   created_at, updated_at)
+		VALUES (?, ?, 'task', 'desc', ?, ?, ?, ?)`,
+		taskID, projectID, priority, model, now, now)
+	if err != nil {
+		t.Fatalf("create task %s in %s: %v", taskID, projectID, err)
+	}
+}
+
+// assertTaskNeverClaimed 鏂█浠诲姟娌℃湁琚鍙栬繃锛氱姸鎬併€佹鏁般€佹寚閽堛€佹椂闂存埑涓庤疆娆￠兘涓嶈兘鏈夌棔杩广€?func (env *testEnv) assertTaskNeverClaimed(t *testing.T, taskID string) {
+	t.Helper()
+
+	var status string
+	var attemptCount int
+	var currentExecutionID, claimedAt sql.NullString
+	err := env.db.QueryRow(`
+		SELECT status, attempt_count, current_execution_id, claimed_at
+		  FROM tasks
+		 WHERE id = ?`, taskID).
+		Scan(&status, &attemptCount, &currentExecutionID, &claimedAt)
+	if err != nil {
+		t.Fatalf("read task %s: %v", taskID, err)
+	}
+
+	if status != "pending" {
+		t.Errorf("task %s status = %q, want pending", taskID, status)
+	}
+	if attemptCount != 0 {
+		t.Errorf("task %s attempt_count = %d, want 0", taskID, attemptCount)
+	}
+	if currentExecutionID.Valid {
+		t.Errorf("task %s current_execution_id = %q, want NULL",
+			taskID, currentExecutionID.String)
+	}
+	if claimedAt.Valid {
+		t.Errorf("task %s claimed_at = %q, want NULL", taskID, claimedAt.String)
+	}
+	if executions := env.executionCount(t, taskID); executions != 0 {
+		t.Errorf("task %s has %d executions, want 0", taskID, executions)
+	}
+}
+
+func TestClaimAllowsTaskOfActiveProject(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-active", 50, "")
+
+	claim, err := env.service.Claim(context.Background(), "agent-1", nil)
+	if err != nil {
+		t.Fatalf("claim active project task: %v", err)
+	}
+	if claim.TaskID != "task-active" {
+		t.Fatalf("claimed task = %q, want task-active", claim.TaskID)
+	}
+	if status := env.taskStatus(t, "task-active"); status != "claimed" {
+		t.Errorf("task status = %q, want claimed", status)
+	}
+	if count := env.executionCount(t, "task-active"); count != 1 {
+		t.Errorf("execution count = %d, want 1", count)
+	}
+}
+
+func TestClaimRejectsTaskOfArchivedProject(t *testing.T) {
+	env := newTestEnv(t)
+	env.setProjectStatus(t, env.projectID, "archived")
+	env.createTask(t, "task-1", 50, "")
+
+	_, err := env.service.Claim(context.Background(), "agent-1", nil)
+	if !errors.Is(err, domain.ErrNoTaskAvailable) {
+		t.Fatalf("claim archived project task = %v, want ErrNoTaskAvailable", err)
+	}
+	env.assertTaskNeverClaimed(t, "task-1")
+}
+
+func TestClaimRejectsTaskOfPausedProject(t *testing.T) {
+	env := newTestEnv(t)
+	env.setProjectStatus(t, env.projectID, "paused")
+	env.createTask(t, "task-1", 50, "")
+
+	_, err := env.service.Claim(context.Background(), "agent-1", nil)
+	if !errors.Is(err, domain.ErrNoTaskAvailable) {
+		t.Fatalf("claim paused project task = %v, want ErrNoTaskAvailable", err)
+	}
+	env.assertTaskNeverClaimed(t, "task-1")
+}
+
+// 褰掓。/鏆傚仠椤圭洰閲岀殑楂樹紭鍏堢骇浠诲姟蹇呴』琚烦杩囷紝鑰屼笉鏄€岄€変腑鍚庨鍙栧け璐ャ€嶃€?func TestClaimSkipsInactiveProjectsAndPicksActive(t *testing.T) {
+	env := newTestEnv(t)
+
+	env.createProject(t, "project-archived")
+	env.setProjectStatus(t, "project-archived", "archived")
+	env.createTaskInProject(t, "task-archived", "project-archived", 90, "")
+
+	env.createProject(t, "project-paused")
+	env.setProjectStatus(t, "project-paused", "paused")
+	env.createTaskInProject(t, "task-paused", "project-paused", 95, "")
+
+	env.createTask(t, "task-active", 10, "")
+
+	claim, err := env.service.Claim(context.Background(), "agent-1", nil)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if claim.TaskID != "task-active" {
+		t.Fatalf("claimed task = %q, want task-active锛堝簲璺宠繃褰掓。/鏆傚仠椤圭洰锛?, claim.TaskID)
+	}
+
+	env.assertTaskNeverClaimed(t, "task-archived")
+	env.assertTaskNeverClaimed(t, "task-paused")
+}
+
+// 骞跺彂棰嗗彇褰掓。椤圭洰鐨勪换鍔★細鎵€鏈夎皟鐢ㄩ兘蹇呴』鎷夸笉鍒颁换鍔★紝涓斾笉鑳界暀涓嬩换浣曢鍙栫棔杩广€?func TestClaimConcurrentOnArchivedProject(t *testing.T) {
+	env := newTestEnv(t)
+	env.setProjectStatus(t, env.projectID, "archived")
+	env.createTask(t, "task-1", 50, "")
+	env.createTask(t, "task-2", 40, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const goroutines = 8
+	var waitGroup sync.WaitGroup
+	claimErrors := make([]error, goroutines)
+	for index := 0; index < goroutines; index++ {
+		waitGroup.Add(1)
+		go func(slot int) {
+			defer waitGroup.Done()
+			_, claimErrors[slot] = env.service.Claim(ctx, "agent-1", nil)
+		}(index)
+	}
+	waitGroup.Wait()
+
+	for index, err := range claimErrors {
+		if !errors.Is(err, domain.ErrNoTaskAvailable) {
+			t.Fatalf("concurrent claim %d = %v, want ErrNoTaskAvailable", index, err)
+		}
+	}
+	env.assertTaskNeverClaimed(t, "task-1")
+	env.assertTaskNeverClaimed(t, "task-2")
+}
+
+// TOCTOU 鍥炲綊锛氬€欓€夎鍙栧湪浜嬪姟澶栵紝褰掓。鍦ㄥ€欓€夐€夊嚭鍚庢彁浜ゃ€?//
+// 鐢ㄣ€屽厛鎸佸啓閿併€佷笉鎻愪氦銆嶇殑鏂瑰紡鍒堕€犵獥鍙ｏ細
+//  1. 娴嬭瘯浜嬪姟寮€濮嬪綊妗ｏ紙鎸?IMMEDIATE 鍐欓攣锛屾湭鎻愪氦锛?//  2. Claim 鐨勪簨鍔″鍊欓€夋煡璇粛璇诲埌 active锛圵AL 蹇収锛夛紝閫変腑浠诲姟
+//  3. Claim 鐨?BEGIN IMMEDIATE 琚樆濉?//  4. 娴嬭瘯鎻愪氦褰掓。
+//  5. Claim 鎷垮埌鍐欓攣锛屼簨鍔″唴 EXISTS 鐪嬪埌 archived 鈫?0 琛?鈫?棰嗗彇澶辫触
+//
+// 鑻ユ妸椤圭洰鐘舵€佸垽鏂彧鏀惧湪浜嬪姟澶栵紝杩欎竴姝ヤ細鎴愬姛棰嗗彇褰掓。椤圭洰鐨勪换鍔°€?func TestClaimSeesArchiveCommittedAfterCandidateRead(t *testing.T) {
+	env := newTestEnv(t)
+	env.createTask(t, "task-1", 50, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	archiveTx, err := database.WriteTx(ctx, env.db)
+	if err != nil {
+		t.Fatalf("begin archive transaction: %v", err)
+	}
+	if _, err := archiveTx.ExecContext(ctx,
+		`UPDATE projects SET status = 'archived' WHERE id = ?`, env.projectID); err != nil {
+		archiveTx.Rollback()
+		t.Fatalf("archive project in transaction: %v", err)
+	}
+
+	claimResult := make(chan error, 1)
+	go func() {
+		_, claimErr := env.service.Claim(ctx, "agent-1", nil)
+		claimResult <- claimErr
+	}()
+
+	// 缁?Claim 鐣欏嚭銆屽畬鎴愬€欓€夋煡璇㈠苟闃诲鍦?BEGIN IMMEDIATE銆嶇殑鏃堕棿銆?	time.Sleep(300 * time.Millisecond)
+
+	if err := archiveTx.Commit(); err != nil {
+		t.Fatalf("commit archive: %v", err)
+	}
+
+	claimErr := <-claimResult
+	if !errors.Is(claimErr, domain.ErrNoTaskAvailable) {
+		t.Fatalf("claim after archive commit = %v, want ErrNoTaskAvailable", claimErr)
+	}
+	env.assertTaskNeverClaimed(t, "task-1")
+}
+
+========================================================================
+文件路径：internal/execution/sweep_test.go
+========================================================================
+package execution_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/acmpjob/ai-agent-platform/internal/domain"
+	"github.com/acmpjob/ai-agent-platform/internal/execution"
+	"github.com/acmpjob/ai-agent-platform/internal/task"
+)
+
+// sweepTestEnv 鏄?P1 娴嬭瘯涓撶敤鐜锛氱敤鍥哄畾鏃堕挓鎺у埗鍒版湡涓庡惁锛屼笉闈犵湡瀹炵瓑寰呫€?// Service.now 閫氳繃 NewService 鍐呴儴 time.Now 娉ㄥ叆锛岃繖閲屾敼鐢ㄧ嫭绔?env 瀛楁鍦ㄥ缓搴撴椂瀵归綈锛?// 娴嬭瘯閲岄€氳繃鐩存帴鍐?lease_expires_at / expires_at 鐨勮繃鍘绘椂闂村埗閫犲埌鏈燂紝姣旀敼鏃堕挓鏇寸ǔ銆?// 璇存槑锛歟xecution.Service 鐨?now 鏄鏈夊瓧娈碉紝娴嬭瘯鏃犳硶鏀癸紱鏈枃浠剁粺涓€鐢?DB 鏃堕棿鎴冲埗閫犺繃鏈熴€?func newSweepTestEnv(t *testing.T) (*testEnv, context.Context) {
+	t.Helper()
+	return newTestEnv(t), context.Background()
+}
+
+func (env *testEnv) expireLease(t *testing.T, executionID string) {
+	t.Helper()
+	past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+	if _, err := env.db.Exec(`UPDATE task_executions SET lease_expires_at = ? WHERE id = ?`, past, executionID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+}
+
+func (env *testEnv) insertApprovalRow(t *testing.T, taskID, executionID, approvalID, approvalStatus, replyStatus string, expiresAt time.Time) {
+	t.Helper()
+	now := domain.FormatTime(time.Now().UTC())
+	decidedAt := interface{}(nil)
+	if approvalStatus != "pending" {
+		decidedAt = now
+	}
+	_, err := env.db.Exec(`
+		INSERT INTO task_approvals
+			(id, task_id, execution_id, action, status, source, reply_status, decided_at, expires_at, created_at, updated_at)
+		VALUES (?, ?, ?, 'shell: git push', ?, 'opencode_permission', ?, ?, ?, ?, ?)`,
+		approvalID, taskID, executionID, approvalStatus, replyStatus, decidedAt, domain.FormatTime(expiresAt), now, now)
+	if err != nil {
+		t.Fatalf("insert approval %s: %v", approvalID, err)
+	}
+}
+
+func (env *testEnv) approvalStatus(t *testing.T, approvalID string) string {
+	t.Helper()
+	var st string
+	if err := env.db.QueryRow(`SELECT status FROM task_approvals WHERE id = ?`, approvalID).Scan(&st); err != nil {
+		t.Fatalf("read approval status: %v", err)
+	}
+	return st
+}
+
+func (env *testEnv) approvalReplyStatus(t *testing.T, approvalID string) string {
+	t.Helper()
+	var st string
+	if err := env.db.QueryRow(`SELECT reply_status FROM task_approvals WHERE id = ?`, approvalID).Scan(&st); err != nil {
+		t.Fatalf("read approval reply_status: %v", err)
+	}
+	return st
+}
+
+// P1-T1 姝ｅ父鍥炴敹锛氳繃鏈熻疆娆¤缁撴潫銆乸ending 瀹℃壒鍙栨秷銆佷换鍔℃寜鍘诲悜钀藉畾锛堥粯璁ゅ洖 pending锛夈€?func TestSweepP1T01NormalReclaim(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t01")
+	env.insertApprovalRow(t, taskID, executionID, "approval-t01", "pending", "", time.Now().UTC().Add(time.Hour))
+	// 鏍囪涓?running 浠ヨ蛋姝ｅ父娴佽浆
+	if _, err := env.db.Exec(`UPDATE tasks SET status = 'running' WHERE id = ?`, taskID); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	env.expireLease(t, executionID)
+
+	result, err := env.service.ReclaimExpiredExecution(ctx, executionID)
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if !result.Reclaimed {
+		t.Fatal("expected reclaimed")
+	}
+	if status := env.executionStatus(t, executionID); status != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", status)
+	}
+	if st := env.approvalStatus(t, "approval-t01"); st != "cancelled" {
+		t.Fatalf("pending approval = %s, want cancelled", st)
+	}
+	if status := env.taskStatus(t, taskID); status != task.StatusPending {
+		t.Fatalf("task = %s, want pending", status)
+	}
+}
+
+// P1-T2 缁鍏堟彁浜わ細sweep 0 琛岋紝骞傜瓑锛堢画绉熸妸鍒版湡鏃堕棿鎺ㄥ悗锛屽洖鏀惰皳璇嶅懡涓?0 琛岋級銆?func TestSweepP1T02RenewWinsReclaimNoops(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	env.createTask(t, "task-t02", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	// 鍏堢画绉燂紙lease 杩樺湪鏈夋晥鏈熷唴锛夛紝鍐嶆壂锛氬簲 0 琛屻€?	if _, err := env.service.RenewLease(ctx, claim.ExecutionID, tokenHash); err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	reclaimed, err := env.service.ReclaimAllExpired(ctx, 100)
+	if err != nil {
+		t.Fatalf("reclaim all: %v", err)
+	}
+	if reclaimed != 0 {
+		t.Fatalf("reclaimed = %d, want 0", reclaimed)
+	}
+	if status := env.executionStatus(t, claim.ExecutionID); status != execution.StatusActive {
+		t.Fatalf("execution = %s, want active", status)
+	}
+}
+
+// P1-T3 鍥炴敹鍏堟彁浜わ細鍚庣画缁琚嫆锛圗rrLeaseExpired锛夈€?func TestSweepP1T03ReclaimWinsRenewRejected(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	env.createTask(t, "task-t03", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	env.expireLease(t, claim.ExecutionID)
+
+	if _, err := env.service.ReclaimExpiredExecution(ctx, claim.ExecutionID); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	if _, err := env.service.RenewLease(ctx, claim.ExecutionID, tokenHash); !errors.Is(err, domain.ErrLeaseExpired) {
+		t.Fatalf("renew after reclaim = %v, want ErrLeaseExpired", err)
+	}
+}
+
+// P1-T4 鍐崇瓥鍏堜簬鍥炴敹锛歛pproved 璇佹嵁琚敹灏撅紙鏍?unknown锛夛紱P2 璧蜂换鍔?fail-closed 钀?failed(approval_delivery_unknown)銆?func TestSweepP1T04ApprovedUnconfirmedEvidenceOnly(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t04")
+	// 鍐崇瓥鍏堣惤鍦帮細approved 涓旀湭纭
+	env.insertApprovalRow(t, taskID, executionID, "approval-t04", "approved", "", time.Now().UTC().Add(-2*time.Minute))
+	if _, err := env.db.Exec(`UPDATE tasks SET status = 'running' WHERE id = ?`, taskID); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	env.expireLease(t, executionID)
+
+	if _, err := env.service.ReclaimExpiredExecution(ctx, executionID); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	// P2 U2 fail-closed锛歳eply_status=unknown銆乻tatus 浠?approved銆佸璁?1 鏉★紱
+	// 浠诲姟钀?failed(approval_delivery_unknown) 涓旀竻鍗犵敤鎸囬拡锛屼笉寰楀洖 pending銆?	if st := env.approvalReplyStatus(t, "approval-t04"); st != "unknown" {
+		t.Fatalf("reply_status = %q, want unknown", st)
+	}
+	if st := env.approvalStatus(t, "approval-t04"); st != "approved" {
+		t.Fatalf("approval status = %s, want approved (evidence-only)", st)
+	}
+	if count := env.auditCount(t, "approval.reply_unconfirmed", "approval-t04"); count != 1 {
+		t.Fatalf("reply_unconfirmed audits = %d, want 1", count)
+	}
+	if status := env.taskStatus(t, taskID); status != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (approval_delivery_unknown, fail-closed)", status)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("task error_code = %q, want approval_delivery_unknown", code)
+	}
+	var currentExecutionID sql.NullString
+	if err := env.db.QueryRow(
+		`SELECT current_execution_id FROM tasks WHERE id = ?`, taskID).Scan(&currentExecutionID); err != nil {
+		t.Fatalf("read current_execution_id: %v", err)
+	}
+	if currentExecutionID.Valid && currentExecutionID.String != "" {
+		t.Fatalf("current_execution_id = %q, want cleared", currentExecutionID.String)
+	}
+	if status := env.executionStatus(t, executionID); status != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended", status)
+	}
+}
+
+// P1-T5 Sweep 瀹℃壒閫昏緫杩囨湡锛歱ending鈫抏xpired + 瀹¤ 1 鏉★紱閲嶅鎵笉閲嶅瀹¤銆?func TestSweepP1T05PendingApprovalExpiry(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t05")
+	env.insertApprovalRow(t, taskID, executionID, "approval-t05", "pending", "", time.Now().UTC().Add(-time.Minute))
+
+	// 鐩存帴璺戜竴杞?sweep锛堝洓闃舵锛夈€?	env.service.RunSweepOnceForTest(ctx)
+
+	if st := env.approvalStatus(t, "approval-t05"); st != "expired" {
+		t.Fatalf("approval = %s, want expired", st)
+	}
+	if count := env.auditCount(t, "approval.expired", "approval-t05"); count != 1 {
+		t.Fatalf("expired audits = %d, want 1", count)
+	}
+	// 閲嶅璺戯細浠?1 鏉°€?	env.service.RunSweepOnceForTest(ctx)
+	if count := env.auditCount(t, "approval.expired", "approval-t05"); count != 1 {
+		t.Fatalf("after re-sweep expired audits = %d, want 1", count)
+	}
+}
+
+// P1-T6 閫佽揪鏈熼檺锛歛pproved/rejected 鏈‘璁も啋unknown + 瀹¤锛涘凡纭琛屼笉鍔紱閲嶅鎵箓绛夈€?func TestSweepP1T06DeliveryDeadline(t *testing.T) {
+	env, _ := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t06")
+	past := time.Now().UTC().Add(-2 * time.Minute)
+	env.insertApprovalRow(t, taskID, executionID, "approval-t06a", "approved", "", past)
+	env.insertApprovalRow(t, taskID, executionID, "approval-t06r", "rejected", "", past)
+	env.insertApprovalRow(t, taskID, executionID, "approval-t06c", "approved", "once", past)
+	// 宸茬‘璁よ闇€鍥炲～ reply_confirmed_at锛屽惁鍒欒皳璇嶏紙IS NULL锛変粛鍛戒腑鈥斺€旀墜鍔ㄨ涓娿€?	if _, err := env.db.Exec(`UPDATE task_approvals SET reply_confirmed_at = ? WHERE id = 'approval-t06c'`, domain.NowText()); err != nil {
+		t.Fatalf("confirm t06c: %v", err)
+	}
+
+	env.service.RunSweepOnceForTest(context.Background())
+
+	if st := env.approvalReplyStatus(t, "approval-t06a"); st != "unknown" {
+		t.Fatalf("t06a reply_status = %q, want unknown", st)
+	}
+	if st := env.approvalReplyStatus(t, "approval-t06r"); st != "unknown" {
+		t.Fatalf("t06r reply_status = %q, want unknown", st)
+	}
+	if st := env.approvalReplyStatus(t, "approval-t06c"); st != "once" {
+		t.Fatalf("t06c reply_status = %q, want once (confirmed untouched)", st)
+	}
+	if count := env.auditCount(t, "approval.reply_unconfirmed", "approval-t06a"); count != 1 {
+		t.Fatalf("t06a audits = %d, want 1", count)
+	}
+	if count := env.auditCount(t, "approval.reply_unconfirmed", "approval-t06c"); count != 0 {
+		t.Fatalf("t06c audits = %d, want 0", count)
+	}
+}
+
+// P1-T7 鍙?Hub 鍙?sweep锛氫袱涓?Service 瀹炰緥鍚屽簱骞跺彂鎵紝绗簩鑰?0 琛屻€佹棤閲嶅瀹¤銆?func TestSweepP1T07DoubleHubIdempotent(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t07")
+	env.insertApprovalRow(t, taskID, executionID, "approval-t07", "pending", "", time.Now().UTC().Add(-time.Minute))
+
+	other := execution.NewService(env.db, execution.Config{LeaseSeconds: 300, ArtifactsDir: env.artifactsDir}, env.publisher)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); env.service.RunSweepOnceForTest(ctx) }()
+	go func() { defer wg.Done(); other.RunSweepOnceForTest(ctx) }()
+	wg.Wait()
+
+	if st := env.approvalStatus(t, "approval-t07"); st != "expired" {
+		t.Fatalf("approval = %s, want expired", st)
+	}
+	if count := env.auditCount(t, "approval.expired", "approval-t07"); count != 1 {
+		t.Fatalf("expired audits = %d, want 1 (no double audit)", count)
+	}
+}
+
+// P1-T8 鍧忚娉ㄥ叆锛氶潪娉曚换鍔＄姸鎬佸彧澶辫触 1 娆★紙鎻愪氦鍨嬫敹灏撅級锛屽悓鎵瑰叾浣欐甯搞€?func TestSweepP1T08BlockedTransitionFinalizedOnce(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	// 鍧忚锛氫换鍔?status='review'锛堝洖鏀剁洰鏍?pending 鍚堟硶锛焤eview鈫抪ending 鏄?user_reject锛屽悎娉曪級銆?	// 鍒堕€犵湡姝ｉ潪娉曪細浠诲姟宸叉槸缁堟€?completed锛宔xecution 鍗磋繕 active 涓旇繃鏈熴€?	// ValidateTransition(completed鈫抪ending) 蹇呭け璐ワ紝璧板潖琛屾敹灏俱€?	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t08")
+	if _, err := env.db.Exec(`UPDATE tasks SET status = 'completed' WHERE id = ?`, taskID); err != nil {
+		t.Fatalf("dirty task: %v", err)
+	}
+	env.expireLease(t, executionID)
+
+	// 濂借锛氬彟涓€涓甯镐换鍔′竴骞惰繃鏈燂紝搴斿湪鍚屾壒姝ｅ父鍥炴敹銆?	goodTaskID, goodExecutionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t08-good")
+	if _, err := env.db.Exec(`UPDATE tasks SET status = 'running' WHERE id = ?`, goodTaskID); err != nil {
+		t.Fatalf("mark good running: %v", err)
+	}
+	env.expireLease(t, goodExecutionID)
+
+	reclaimed, err := env.service.ReclaimAllExpired(ctx, 100)
+	if err != nil {
+		t.Logf("reclaim all firstError (expected for dirty row path check): %v", err)
+	}
+	_ = reclaimed
+
+	// 鍧忚 execution 宸茬粨鏉燂紙鏀跺熬鎻愪氦锛夛紝浠诲姟鐘舵€佷笉鍔紙浠?completed锛夈€?	if status := env.executionStatus(t, executionID); status != execution.StatusEnded {
+		t.Fatalf("blocked execution = %s, want ended", status)
+	}
+	if status := env.taskStatus(t, taskID); status != task.StatusCompleted {
+		t.Fatalf("blocked task = %s, want completed (untouched)", status)
+	}
+	if count := env.auditCount(t, "reclaim.blocked_transition", executionID); count != 1 {
+		t.Fatalf("blocked_transition audits = %d, want 1", count)
+	}
+	// 濂借姝ｅ父鍥炴敹鍒?pending銆?	if status := env.taskStatus(t, goodTaskID); status != task.StatusPending {
+		t.Fatalf("good task = %s, want pending", status)
+	}
+	// 鍐嶆壂涓€娆★細鍧忚 execution 宸?ended 涓嶅啀鍏ラ€夛紝瀹¤浠?1 鏉°€?	_, _ = env.service.ReclaimAllExpired(ctx, 100)
+	if count := env.auditCount(t, "reclaim.blocked_transition", executionID); count != 1 {
+		t.Fatalf("blocked_transition audits after re-sweep = %d, want 1", count)
+	}
+}
+
+// P1-T10 鍏冲仠椤哄簭锛歊unSweeper 鍦?ctx 鍙栨秷鍚庨€€鍑猴紝涓斿彇娑堝悗涓嶅啀鍐欏簱銆?// 鐪熸鐨勫叧鍋滈『搴忥紙鍏堝仠 sweep 鍐嶅仠 HTTP 鍐嶅叧搴擄級鐢?main.go 浠ｇ爜缁撴瀯淇濊瘉锛?// 鏈敤渚嬪彧楠岃瘉 RunSweeper 鐨勫彲鍙栨秷鎬т笌鍋滃悗闈欓粯銆?func TestSweepP1T10RunSweeperStopsOnContextCancel(t *testing.T) {
+	env, _ := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t10")
+	env.insertApprovalRow(t, taskID, executionID, "approval-t10", "pending", "", time.Now().UTC().Add(-time.Minute))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.service.RunSweeper(ctx, execution.SweepOptions{Interval: 20 * time.Millisecond, BatchLimit: 100, CancelGrace: time.Minute})
+	}()
+
+	// 绛夐杞壂瀹岋紙approval 鍙?expired锛夈€?	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if env.approvalStatus(t, "approval-t10") == "expired" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.approvalStatus(t, "approval-t10") != "expired" {
+		t.Fatal("sweeper did not expire approval within deadline")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sweeper did not stop after cancel")
+	}
+
+	// 鍋滃悗鎻掑叆鏂扮殑杩囨湡瀹℃壒锛岀瓑寰呮暟涓懆鏈燂紝纭涓嶅啀琚鐞嗭紙鍋滃啓锛夈€?	env.insertApprovalRow(t, taskID, executionID, "approval-t10b", "pending", "", time.Now().UTC().Add(-time.Minute))
+	time.Sleep(100 * time.Millisecond)
+	if st := env.approvalStatus(t, "approval-t10b"); st != "pending" {
+		t.Fatalf("approval after stop = %s, want pending (no writes after stop)", st)
+	}
+}
+
+// P1-T11 寮傚父涓嶅穿婧冿細RunSweeper 棣栬疆鎵埌鍧忔暟鎹悗浠嶇户缁紝涓嬩竴鍛ㄦ湡姝ｅ父鍥炴敹銆?// 浠ュ潖琛岋紙completed 浠诲姟 + 杩囨湡 execution锛夐獙璇侊細sweep 涓嶉€€鍑恒€佸ソ琛岀収甯稿洖鏀躲€?func TestSweepP1T11SweeperSurvivesBadRow(t *testing.T) {
+	env, _ := newSweepTestEnv(t)
+	badTaskID, badExecutionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t11-bad")
+	if _, err := env.db.Exec(`UPDATE tasks SET status = 'completed' WHERE id = ?`, badTaskID); err != nil {
+		t.Fatalf("dirty: %v", err)
+	}
+	env.expireLease(t, badExecutionID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.service.RunSweeper(ctx, execution.SweepOptions{Interval: 20 * time.Millisecond, BatchLimit: 100, CancelGrace: time.Minute})
+	}()
+	defer func() { cancel(); <-done }()
+
+	// 鍧忚琚敹灏惧悗锛屾彃鍏ヤ竴涓ソ琛岃繃鏈熷鎵癸紝楠岃瘉鍚庣画鍛ㄦ湡浠嶅湪宸ヤ綔銆?	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if env.executionStatus(t, badExecutionID) == execution.StatusEnded {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.executionStatus(t, badExecutionID) != execution.StatusEnded {
+		t.Fatal("bad row not finalized by sweeper")
+	}
+
+	goodTaskID, goodExecutionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t11-good")
+	env.insertApprovalRow(t, goodTaskID, goodExecutionID, "approval-t11", "pending", "", time.Now().UTC().Add(-time.Minute))
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if env.approvalStatus(t, "approval-t11") == "expired" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.approvalStatus(t, "approval-t11") != "expired" {
+		t.Fatal("sweeper stopped working after bad row")
+	}
+}
+
+// P1-T14 鍚屾壒閲嶅鎵箓绛夊洓涓嶅彉閲忥紙瀹¤/execution/attempt/鍘诲悜锛変簩娆?0 琛岋紱鍚苟鍙戠画绉熶簤鎶€?func TestSweepP1T14RepeatSweepIdempotentAndConcurrentRenew(t *testing.T) {
+	env, ctx := newSweepTestEnv(t)
+	env.createTask(t, "task-t14", 50, "")
+	claim, err := env.service.Claim(ctx, "agent-1", nil)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	taskID, executionID := claim.TaskID, claim.ExecutionID
+	if _, err := env.db.Exec(`UPDATE tasks SET status = 'running' WHERE id = ?`, taskID); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	env.insertApprovalRow(t, taskID, executionID, "approval-t14", "approved", "", time.Now().UTC().Add(-2*time.Minute))
+	beforeAttempts := env.attemptCount(t, taskID)
+	env.expireLease(t, executionID)
+
+	// 骞跺彂锛?00 娆￠殢鏈轰氦閿欑画绉熶笌鍥炴敹锛屾柇瑷€涓嶅彉寮忔亽鎴愮珛銆?	tokenHash := execution.HashClaimToken(claim.ClaimToken)
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); _, _ = env.service.RenewLease(ctx, executionID, tokenHash) }()
+		go func() { defer wg.Done(); _, _ = env.service.ReclaimExpiredExecution(ctx, executionID) }()
+	}
+	wg.Wait()
+
+	// 涓嶅彉閲忥細execution 宸茬粨鏉燂紙鍥炴敹蹇呰揪缁堟€侊紝缁鍦ㄨ繃鏈熷悗蹇呭け璐ワ級銆?	if status := env.executionStatus(t, executionID); status != execution.StatusEnded {
+		t.Fatalf("execution = %s, want ended after concurrent race", status)
+	}
+	// attempt 涓嶈鍥炴敹娑堣€椼€?	if got := env.attemptCount(t, taskID); got != beforeAttempts {
+		t.Fatalf("attempt_count = %d, want %d (sweep must not consume)", got, beforeAttempts)
+	}
+	// approved 鏈‘璁ゅ凡鏍?unknown锛屽璁℃伆 1 鏉°€?	if st := env.approvalReplyStatus(t, "approval-t14"); st != "unknown" {
+		t.Fatalf("reply_status = %q, want unknown", st)
+	}
+	if count := env.auditCount(t, "approval.reply_unconfirmed", "approval-t14"); count != 1 {
+		t.Fatalf("reply_unconfirmed audits = %d, want 1", count)
+	}
+
+	// 閲嶅鎵細鍥涗笉鍙橀噺浜屾鎴愮珛銆?	endedBefore := env.executionEndedAt(t, executionID)
+	_, _ = env.service.ReclaimAllExpired(ctx, 100)
+	env.service.RunSweepOnceForTest(ctx)
+	if count := env.auditCount(t, "approval.reply_unconfirmed", "approval-t14"); count != 1 {
+		t.Fatalf("audits after re-sweep = %d, want 1", count)
+	}
+	if got := env.attemptCount(t, taskID); got != beforeAttempts {
+		t.Fatalf("attempt_count after re-sweep = %d, want %d", got, beforeAttempts)
+	}
+	if env.executionEndedAt(t, executionID) != endedBefore {
+		t.Fatal("execution ended_at changed on re-sweep")
+	}
+	// 浠诲姟鍘诲悜锛歛pproved 鏈‘璁ゆ椂 P2 fail-closed 钀?failed锛涢噸澶嶆壂 0 琛岋紝缁堟€佺ǔ瀹氫笉鍙樸€?	if status := env.taskStatus(t, taskID); status != task.StatusFailed {
+		t.Fatalf("task = %s, want failed (stable fail-closed)", status)
+	}
+	if code := env.taskErrorCode(t, taskID); code != "approval_delivery_unknown" {
+		t.Fatalf("task error_code = %q, want approval_delivery_unknown", code)
+	}
+}
+
+func (env *testEnv) executionEndedAt(t *testing.T, executionID string) string {
+	t.Helper()
+	var endedAt sql.NullString
+	if err := env.db.QueryRow(`SELECT ended_at FROM task_executions WHERE id = ?`, executionID).Scan(&endedAt); err != nil {
+		t.Fatalf("read ended_at: %v", err)
+	}
+	if !endedAt.Valid {
+		return ""
+	}
+	return endedAt.String
+}
+
+// P1-T12 zero interval fallback: Interval=0 must not panic, first sweep still runs
+func TestSweepP1T12ZeroIntervalFallsBackNoPanic(t *testing.T) {
+	env, _ := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t12")
+	env.insertApprovalRow(t, taskID, executionID, "approval-t12", "pending", "", time.Now().UTC().Add(-time.Minute))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.service.RunSweeper(ctx, execution.SweepOptions{Interval: 0, BatchLimit: 0, CancelGrace: time.Minute})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if env.approvalStatus(t, "approval-t12") == "expired" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.approvalStatus(t, "approval-t12") != "expired" {
+		t.Fatal("first sweep with Interval=0 fallback did not run")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sweeper with Interval=0 fallback did not stop")
+	}
+}
+
+// P1-T10b lifecycle: cancelling during a sweep stops new phases and RunSweeper exits;
+// after exit no further writes happen (rows inserted after exit stay untouched).
+func TestSweepP1T10bCancelDuringSweepStopsAndExits(t *testing.T) {
+	env, _ := newSweepTestEnv(t)
+	taskID, executionID := env.newClaimedExecution(t, env.projectID, "agent-1", "p1-t10b")
+	env.insertApprovalRow(t, taskID, executionID, "approval-t10b", "pending", "", time.Now().UTC().Add(-time.Minute))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.service.RunSweeper(ctx, execution.SweepOptions{Interval: 20 * time.Millisecond, BatchLimit: 100, CancelGrace: time.Minute})
+	}()
+	// wait for first sweep to expire the approval, then cancel
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if env.approvalStatus(t, "approval-t10b") == "expired" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.approvalStatus(t, "approval-t10b") != "expired" {
+		t.Fatal("first sweep did not expire approval")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunSweeper did not exit after cancel")
+	}
+	// after exit, a new overdue approval must stay untouched across several would-be ticks
+	env.insertApprovalRow(t, taskID, executionID, "approval-t10c", "pending", "", time.Now().UTC().Add(-time.Minute))
+	time.Sleep(120 * time.Millisecond)
+	if st := env.approvalStatus(t, "approval-t10c"); st != "pending" {
+		t.Fatalf("approval after exit = %s, want pending (no writes after exit)", st)
+	}
+}

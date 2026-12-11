@@ -214,30 +214,28 @@ func (service *Service) verifyExecutionOwnership(
 func (service *Service) WorkerCreateApproval(
 	ctx context.Context, agentID, executionID, plainClaimToken string, input CreateApprovalInput,
 ) (*ApprovalRecord, bool, time.Time, error) {
-	now := service.now().UTC()
-	tx, err := database.ReadTx(ctx, service.db)
-	if err != nil {
-		return nil, false, time.Time{}, fmt.Errorf("begin worker approval ownership read: %w", err)
+	var leaseExpiresAt time.Time
+	verifyWorker := func(ctx context.Context, tx *sql.Tx, now time.Time) (string, string, time.Time, error) {
+		record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
+		if err != nil {
+			return "", "", time.Time{}, err
+		}
+		var projectID string
+		var cancelRequested int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT project_id, cancel_requested FROM tasks WHERE id = ?`, record.TaskID).
+			Scan(&projectID, &cancelRequested); err != nil {
+			return "", "", time.Time{}, fmt.Errorf("load task %s scope: %w", record.TaskID, err)
+		}
+		if cancelRequested == 1 {
+			return "", "", time.Time{}, fmt.Errorf("%w: task %s", domain.ErrCancelRequested, record.TaskID)
+		}
+		leaseExpiresAt = record.LeaseExpiresAt
+		return projectID, record.TaskID, record.LeaseExpiresAt, nil
 	}
-	defer tx.Rollback()
-	record, err := service.verifyWorkerExecution(ctx, tx, agentID, executionID, plainClaimToken, now)
-	if err != nil {
-		return nil, false, time.Time{}, err
-	}
-	var projectID string
-	var cancelRequested int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT project_id, cancel_requested FROM tasks WHERE id = ?`, record.TaskID).
-		Scan(&projectID, &cancelRequested); err != nil {
-		return nil, false, time.Time{}, fmt.Errorf("load task %s scope: %w", record.TaskID, err)
-	}
-	if cancelRequested == 1 {
-		return nil, false, time.Time{}, fmt.Errorf("%w: task %s", domain.ErrCancelRequested, record.TaskID)
-	}
-	tx.Rollback()
-	recordResult, created, err := service.createApprovalInternal(ctx, projectID, record.TaskID, executionID, input, true)
-	// 返回校验时读到的真实租约到期（非配置总时长推算）；handler 不依赖此值做超时收敛。
-	return recordResult, created, record.LeaseExpiresAt, err
+	// project/task 占位由 verifier 在同一 WriteTx 内从 DB 推导覆盖，不接受客户端自报。
+	recordResult, created, err := service.createApprovalInternalWorker(ctx, "", "", executionID, input, true, verifyWorker)
+	return recordResult, created, leaseExpiresAt, err
 }
 
 // WorkerWaitApproval is History read-only long poll; never writes delivered_at.
