@@ -714,7 +714,7 @@ func (rt *workerRuntime) runOnce(ctx context.Context, claim *client.ClaimResult)
 		run.markQuarantined()
 		quarantinedRun = true
 		_ = rt.collector.RecordRuntimeResult(executionID, result)
-		_ = rt.collector.RecordLog(executionID, "error", "execution quarantined: process exit not confirmed; local active retained, hub lease kept by renew, manual recovery required")
+		_ = rt.collector.RecordLog(executionID, "error", "execution quarantined: "+result.ErrorMessage+"; local active retained, hub lease kept by renew, manual recovery required")
 		if _, finalizeErr := rt.collector.Finalize(ctx, executionID, run.projectRoot, result, baseline, nil); finalizeErr != nil {
 			rt.logger.Warn("finalize quarantined execution failed", "execution_id", executionID, "error", finalizeErr)
 		}

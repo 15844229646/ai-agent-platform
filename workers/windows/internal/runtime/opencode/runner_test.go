@@ -419,6 +419,12 @@ func TestRunnerQuarantinedRetainsActiveID(t *testing.T) {
 	if fakeProcess.closeCalls.Load() == 0 {
 		t.Fatal("fake process Close must be called")
 	}
+	if !strings.Contains(result.ErrorMessage, "process_exit_unconfirmed") {
+		t.Fatalf("ErrorMessage must identify process_exit_unconfirmed, got %q", result.ErrorMessage)
+	}
+	if !strings.Contains(result.ErrorMessage, "waiting for process exit timed out") {
+		t.Fatalf("ErrorMessage must retain WaitTimeout detail, got %q", result.ErrorMessage)
+	}
 }
 
 func TestRunnerQuarantineAfterCloseTimeoutIsLabeled(t *testing.T) {
@@ -1029,8 +1035,11 @@ func TestRunnerOrphanChildDoesNotBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if result.State != StateSucceeded {
-		t.Errorf("result = %+v", result)
+	// P3-11 语义变更：孤儿孙进程持有管道写端，Reader 在 R1(2s) 内无 EOF；
+	// Runner 强制关读端后 Reader 读到错误并在 R2 内退出，属 reader_stalled
+	// （输出可能不完整），终局 Failed，不得再按旧语义误报 Succeeded。
+	if result.State != StateFailed || result.ErrorCode != "reader_stalled" {
+		t.Errorf("result = %+v, want Failed/reader_stalled", result)
 	}
 	if elapsed := time.Since(started); elapsed > 10*time.Second {
 		t.Errorf("runner waited too long: %s", elapsed)
@@ -1242,4 +1251,447 @@ func TestEventPayloadIsJSON(t *testing.T) {
 		}
 	}
 	runner.Wait(context.Background(), request.ExecutionID)
+}
+
+// gatedReader 是测试专用 ReadCloser：Read 先原样吐出一行 payload，之后阻塞在
+// release 通道；Close 只计数不释放 Read。Reader 的停滞与退出时机完全由测试经
+// Release() 单点控制，不依赖操作系统管道「关读端是否打断阻塞 Read」的平台行为。
+type gatedReader struct {
+	payload     []byte
+	release     chan struct{}
+	releaseOnce sync.Once
+	served      atomic.Int32
+	closeCount  atomic.Int32
+}
+
+func newGatedReader(payload string) *gatedReader {
+	return &gatedReader{payload: []byte(payload), release: make(chan struct{})}
+}
+
+func (gated *gatedReader) Read(buf []byte) (int, error) {
+	if gated.served.CompareAndSwap(0, 1) {
+		copy(buf, gated.payload)
+		return len(gated.payload), nil
+	}
+	<-gated.release
+	return 0, io.EOF
+}
+
+func (gated *gatedReader) Close() error {
+	gated.closeCount.Add(1)
+	return nil
+}
+
+// Release 放行阻塞中的 Read 并返回 EOF；重复调用安全（sync.Once）。
+func (gated *gatedReader) Release() {
+	gated.releaseOnce.Do(func() { close(gated.release) })
+}
+
+// newGatedRunner 装配真实 Runner + fake 进程 + gatedReader：fake Wait 的等待通道
+// 由调用方预置（预关闭=立即退出；保持打开=阻塞至测试关闭），两路读端均为
+// gatedReader，初始事件各一行。复用与 newQuarantineRunner 相同的 hook 接线。
+func newGatedRunner(t *testing.T, fakeProcess *fakeManagedProcess, stdoutPayload, stderrPayload string) (*Runner, Request, *gatedReader, *gatedReader) {
+	t.Helper()
+	runner, request := newTestRunner(t, "normal", nil)
+	gatedStdout := newGatedReader(stdoutPayload)
+	gatedStderr := newGatedReader(stderrPayload)
+	runner.startProcessHook = func(run *runState, req Request, projectRoot, version string) error {
+		run.mu.Lock()
+		run.process = fakeProcess
+		if err := run.setStateLocked(StateRunning); err != nil {
+			run.mu.Unlock()
+			return err
+		}
+		run.stdoutReader = gatedStdout
+		run.stderrReader = gatedStderr
+		run.result = Result{ExecutionID: req.ExecutionID, TaskID: req.TaskID, OpenCodeVersion: version, StartedAt: time.Now().UTC()}
+		run.mu.Unlock()
+		parser := NewParser(runner.config.MaxLineBytes, runner.config.MaxPayloadBytes, runner.config.MaxOutputBytes)
+		run.readers.Add(2)
+		go runner.consumeParse(run, parser, gatedStdout, true)
+		go runner.consumeParse(run, parser, gatedStderr, false)
+		return nil
+	}
+	return runner, request, gatedStdout, gatedStderr
+}
+
+// 轮询 run.cancelReason 直到等于 target（确定性同步信号，替代固定 Sleep 定序）。
+func waitForCancelReason(t *testing.T, runner *Runner, executionID, target string, bound time.Duration) {
+	t.Helper()
+	runner.mu.Lock()
+	run := runner.runs[executionID]
+	runner.mu.Unlock()
+	if run == nil {
+		t.Fatalf("run %s not registered", executionID)
+	}
+	deadline := time.Now().Add(bound)
+	for {
+		run.mu.Lock()
+		reason := run.cancelReason
+		run.mu.Unlock()
+		if reason == target {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancelReason never became %q within %s (last=%q)", target, bound, reason)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A1：进程已退出、Reader 在 R1 超时被强制关读端后于 R2 内退出：
+// 终局_failed(reader_stalled)，不是 Succeeded；events 关闭、activeID 释放、可再 Run。
+func TestRunnerReaderStalledEndsFailedWhenReaderExits(t *testing.T) {
+	waitDone := make(chan struct{})
+	close(waitDone)
+	fakeProcess := &fakeManagedProcess{waitDoneChannel: waitDone}
+	stdoutPayload := "{\"type\":\"text\",\"timestamp\":1796863400000,\"sessionID\":\"ses_gate\",\"part\":{\"type\":\"text\",\"text\":\"first\"}}" + "\n"
+	stderrPayload := "stderr first line" + "\n"
+	runner, request, gatedStdout, gatedStderr := newGatedRunner(t, fakeProcess, stdoutPayload, stderrPayload)
+	defer gatedStdout.Release()
+	defer gatedStderr.Release()
+
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// 初始事件到达即证明 stdout Reader 已越过首行并进入受控阻塞。
+	select {
+	case <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected initial event from gated stdout")
+	}
+	// 等待 R1 超时标记出现（生产界 2s），随后必须等到两个 Reader 的 Close 都发生。
+	waitForCancelReason(t, runner, request.ExecutionID, "reader_stalled", 10*time.Second)
+	closedDeadline := time.Now().Add(5 * time.Second)
+	for gatedStdout.closeCount.Load() == 0 || gatedStderr.closeCount.Load() == 0 {
+		if time.Now().After(closedDeadline) {
+			t.Fatalf("runner never force-closed readers: stdout=%d stderr=%d", gatedStdout.closeCount.Load(), gatedStderr.closeCount.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Close 不释放 Read：此刻显式放行，Reader 在 R2 内 EOF 退出。
+	gatedStdout.Release()
+	gatedStderr.Release()
+
+	// events 必须最终排空关闭（无后台永久阻塞的测试 goroutine）。
+	collected := make(chan int, 1)
+	go func() {
+		count := 0
+		for range events {
+			count++
+		}
+		collected <- count
+	}()
+	select {
+	case <-collected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("events must close after readers exit within R2")
+	}
+
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateFailed || result.Outcome != OutcomeProcessError || result.ErrorCode != "reader_stalled" {
+		t.Fatalf("result = %+v, want Failed/process_error/reader_stalled", result)
+	}
+	if result.State == StateSucceeded {
+		t.Fatal("reader_stalled must never be reported as Succeeded")
+	}
+	if !strings.Contains(result.ErrorMessage, "output may be incomplete") {
+		t.Fatalf("ErrorMessage must say output may be incomplete, got %q", result.ErrorMessage)
+	}
+	runner.mu.Lock()
+	activeID := runner.activeID
+	quarantined := runner.quarantined
+	runner.mu.Unlock()
+	if activeID != "" {
+		t.Fatalf("activeID must be released after reader_stalled failure, got %q", activeID)
+	}
+	if quarantined {
+		t.Fatal("reader_stalled within R2 must not quarantine the runner")
+	}
+	// 后续 Run 可正常启动：用新 executionID 再走 gated 装配并立即放行。
+	waitDone2 := make(chan struct{})
+	close(waitDone2)
+	fakeProcess2 := &fakeManagedProcess{waitDoneChannel: waitDone2}
+	gatedStdout2 := newGatedReader(stdoutPayload)
+	gatedStderr2 := newGatedReader(stderrPayload)
+	defer gatedStdout2.Release()
+	defer gatedStderr2.Release()
+	runner.startProcessHook = func(run *runState, req Request, projectRoot, version string) error {
+		run.mu.Lock()
+		run.process = fakeProcess2
+		if err := run.setStateLocked(StateRunning); err != nil {
+			run.mu.Unlock()
+			return err
+		}
+		run.stdoutReader = gatedStdout2
+		run.stderrReader = gatedStderr2
+		run.result = Result{ExecutionID: req.ExecutionID, TaskID: req.TaskID, OpenCodeVersion: version, StartedAt: time.Now().UTC()}
+		run.mu.Unlock()
+		parser := NewParser(runner.config.MaxLineBytes, runner.config.MaxPayloadBytes, runner.config.MaxOutputBytes)
+		run.readers.Add(2)
+		go runner.consumeParse(run, parser, gatedStdout2, true)
+		go runner.consumeParse(run, parser, gatedStderr2, false)
+		return nil
+	}
+	second := request
+	second.ExecutionID = newTestUUID(t)
+	secondEvents, err := runner.Run(context.Background(), second)
+	if err != nil {
+		t.Fatalf("subsequent Run after reader_stalled: %v", err)
+	}
+	gatedStdout2.Release()
+	gatedStderr2.Release()
+	go func() {
+		for range secondEvents {
+		}
+	}()
+	secondResult, err := runner.Wait(context.Background(), second.ExecutionID)
+	if err != nil {
+		t.Fatalf("second Wait: %v", err)
+	}
+	if secondResult.State == StateQuarantined {
+		t.Fatalf("subsequent run must not be quarantined, got %+v", secondResult)
+	}
+}
+
+// A2：进程已退出、Reader 始终不退出（Close 不放行、测试不在 cleanup 前 Release）：
+// 约 R1+R2(4s) 内有界返回 Quarantined(reader_exit_unconfirmed)，events 保持打开，
+// activeID 保留；cleanup 放行后 events 仍不被迟到关闭（本轮策略）。
+func TestRunnerReaderStalledQuarantinesWhenReaderNeverExits(t *testing.T) {
+	waitDone := make(chan struct{})
+	close(waitDone)
+	fakeProcess := &fakeManagedProcess{waitDoneChannel: waitDone}
+	stdoutPayload := "{\"type\":\"text\",\"timestamp\":1796863400000,\"sessionID\":\"ses_gate\",\"part\":{\"type\":\"text\",\"text\":\"first\"}}" + "\n"
+	stderrPayload := "stderr first line" + "\n"
+	runner, request, gatedStdout, gatedStderr := newGatedRunner(t, fakeProcess, stdoutPayload, stderrPayload)
+
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	start := time.Now()
+	select {
+	case <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected initial event from gated stdout")
+	}
+	// 不释放：等 Runner 自行以 Quarantined 终局返回（名义 4s，裕量放到 15s 防慢 CI 误报）。
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	elapsed := time.Since(start)
+	if result.State != StateQuarantined {
+		t.Fatalf("result state=%s, want quarantined (%+v) after %.1fs", result.State, result, elapsed.Seconds())
+	}
+	if !strings.Contains(result.ErrorMessage, "reader_exit_unconfirmed") {
+		t.Fatalf("ErrorMessage must identify reader_exit_unconfirmed, got %q", result.ErrorMessage)
+	}
+	if !strings.Contains(result.ErrorMessage, "events channel intentionally left open") {
+		t.Fatalf("ErrorMessage must state events intentionally left open, got %q", result.ErrorMessage)
+	}
+	// events 未被关闭：缓冲事件读尽后探测应为「仍打开」而非关闭。
+probeBackground:
+	for {
+		select {
+		case <-events:
+			continue
+		default:
+			break probeBackground
+		}
+	}
+	runner.mu.Lock()
+	activeID := runner.activeID
+	quarantined := runner.quarantined
+	runner.mu.Unlock()
+	if activeID != request.ExecutionID {
+		t.Fatalf("activeID must be retained in quarantine, got %q want %q", activeID, request.ExecutionID)
+	}
+	if !quarantined {
+		t.Fatal("runner.quarantined must be true after reader quarantine")
+	}
+	if _, err := runner.Run(context.Background(), request); !errors.Is(err, ErrQuarantined) {
+		t.Fatalf("subsequent Run err = %v, want ErrQuarantined", err)
+	}
+	// cleanup 放行：Reader 迟到退出，events 必须仍保持打开（本轮无迟到关闭者）。
+	gatedStdout.Release()
+	gatedStderr.Release()
+	time.Sleep(500 * time.Millisecond)
+	select {
+	case _, ok := <-events:
+		if !ok {
+			t.Fatal("events must stay open after late reader exit (no late closer this round)")
+		}
+		t.Fatal("unexpected event after quarantine from released gated reader")
+	default:
+	}
+}
+
+// A3：deadline 先触发（state=Cancelling 时已记 timeout），随后 Reader 在 R2 内退出：
+// reader_stalled 不得覆盖 timeout，终局 TimedOut。
+func TestRunnerReaderStalledDoesNotOverrideTimeout(t *testing.T) {
+	waitDone := make(chan struct{})
+	fakeProcess := &fakeManagedProcess{waitDoneChannel: waitDone}
+	stdoutPayload := "{\"type\":\"text\",\"timestamp\":1796863400000,\"sessionID\":\"ses_gate\",\"part\":{\"type\":\"text\",\"text\":\"first\"}}" + "\n"
+	stderrPayload := "stderr first line" + "\n"
+	runner, request, gatedStdout, gatedStderr := newGatedRunner(t, fakeProcess, stdoutPayload, stderrPayload)
+	defer gatedStdout.Release()
+	defer gatedStderr.Release()
+	// 版本探测走瞬时假进程：真实探测在 race 构建下可能耗尽 500ms deadline，
+	// 使本用例在 Run 入口即失败（CI Race 已实测复现）；探测瞬时返回后
+	// gated Reader 阻塞，deadline 到期触发 Cancelling 的被测路径不变。
+	installInstantProbe(t, runner, "opencode v9.9.9")
+
+	// 短绝对 deadline：进程未退先到期，coordinate 走 ctx.Done 分支并记 timeout，
+	// Cancel fake 后关 waitDone 使 Wait 确认退出，随后走读者排空段。
+	request.Deadline = time.Now().UTC().Add(500 * time.Millisecond)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected initial event from gated stdout")
+	}
+	// 确定性同步①：等状态进入 Cancelling（timeout 已落盘），再关 waitDone 放行进程退出。
+	cancelDeadline := time.Now().Add(10 * time.Second)
+	for runner.GetState(request.ExecutionID) != StateCancelling {
+		if time.Now().After(cancelDeadline) {
+			t.Fatalf("never entered Cancelling, state=%s", runner.GetState(request.ExecutionID))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(waitDone)
+	// 确定性同步②：R1 超时后 Reader 仍阻塞、标记已写（timeout 优先，不被覆盖）；
+	// 观测到两路 Close 后立即放行，Reader 在 R2 内退出。
+	waitForCancelReason(t, runner, request.ExecutionID, "timeout", 15*time.Second)
+	closedDeadline := time.Now().Add(5 * time.Second)
+	for gatedStdout.closeCount.Load() == 0 || gatedStderr.closeCount.Load() == 0 {
+		if time.Now().After(closedDeadline) {
+			t.Fatalf("runner never force-closed readers: stdout=%d stderr=%d", gatedStdout.closeCount.Load(), gatedStderr.closeCount.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	gatedStdout.Release()
+	gatedStderr.Release()
+
+	collected := make(chan struct{}, 1)
+	go func() {
+		for range events {
+		}
+		collected <- struct{}{}
+	}()
+	select {
+	case <-collected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("events must close after readers exit within R2")
+	}
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateTimedOut || result.Outcome != OutcomeTimedOut {
+		t.Fatalf("result = %+v, want TimedOut (reader_stalled must not override timeout)", result)
+	}
+	runner.mu.Lock()
+	activeID := runner.activeID
+	runner.mu.Unlock()
+	if activeID != "" {
+		t.Fatalf("activeID must be released on timeout path, got %q", activeID)
+	}
+}
+
+// C：正常 EOF + 慢速 Collector（逐条延迟）：events 必须在两路 Reader 全部退出
+// 确认后才关闭，Collector 完整排空计数不丢、无 send-on-closed。
+func TestRunnerNormalSlowCollectorDrainsCompletely(t *testing.T) {
+	runner, request := newTestRunner(t, "normal", nil)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	collected := make(chan []Event, 1)
+	go func() {
+		var drained []Event
+		for event := range events {
+			drained = append(drained, event)
+			time.Sleep(10 * time.Millisecond)
+		}
+		collected <- drained
+	}()
+	var drained []Event
+	select {
+	case drained = <-collected:
+	case <-time.After(15 * time.Second):
+		t.Fatal("slow collector must finish draining after events close")
+	}
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateSucceeded {
+		t.Fatalf("result = %+v, want Succeeded", result)
+	}
+	if len(drained) == 0 {
+		t.Fatal("slow collector drained zero events")
+	}
+	for index, event := range drained {
+		if event.Sequence != int64(index+1) {
+			t.Fatalf("event %d sequence=%d, want %d (drain must be complete and ordered)", index, event.Sequence, index+1)
+		}
+	}
+}
+
+// D：fake Wait 与两路 gatedReader Release 同步放行（并发完成竞态）：
+// 终态不得误判 quarantined，events 只关一次，done 不得 double close
+// （panic 即测试失败），activeID 释放，-race -count 循环兜底。
+func TestRunnerConcurrentWaitAndReaderRelease(t *testing.T) {
+	for iteration := 0; iteration < 20; iteration++ {
+		waitDone := make(chan struct{})
+		fakeProcess := &fakeManagedProcess{waitDoneChannel: waitDone}
+		stdoutPayload := "{\"type\":\"text\",\"timestamp\":1796863400000,\"sessionID\":\"ses_gate\",\"part\":{\"type\":\"text\",\"text\":\"first\"}}" + "\n"
+		stderrPayload := "stderr first line" + "\n"
+		runner, request, gatedStdout, gatedStderr := newGatedRunner(t, fakeProcess, stdoutPayload, stderrPayload)
+		events, err := runner.Run(context.Background(), request)
+		if err != nil {
+			t.Fatalf("iteration %d Run: %v", iteration, err)
+		}
+		select {
+		case <-events:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: expected initial event", iteration)
+		}
+		// 三方同瞬间放行：进程 Wait、stdout Reader、stderr Reader。
+		close(waitDone)
+		gatedStdout.Release()
+		gatedStderr.Release()
+		go func() {
+			for range events {
+			}
+		}()
+		result, err := runner.Wait(context.Background(), request.ExecutionID)
+		if err != nil {
+			t.Fatalf("iteration %d Wait: %v", iteration, err)
+		}
+		if result.State == StateQuarantined {
+			t.Fatalf("iteration %d: concurrent completion must not misjudge quarantine, got %+v", iteration, result)
+		}
+		if result.State != StateSucceeded && result.State != StateFailed {
+			t.Fatalf("iteration %d: unexpected terminal state %s (%+v)", iteration, result.State, result)
+		}
+		runner.mu.Lock()
+		activeID := runner.activeID
+		quarantined := runner.quarantined
+		runner.mu.Unlock()
+		if activeID != "" {
+			t.Fatalf("iteration %d: activeID must be released, got %q", iteration, activeID)
+		}
+		if quarantined {
+			t.Fatalf("iteration %d: runner must not be quarantined", iteration)
+		}
+	}
 }

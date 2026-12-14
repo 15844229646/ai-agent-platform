@@ -2551,3 +2551,53 @@ func TestRealRunnerOrphanPipeCollectorDrains(t *testing.T) {
 		t.Logf("goroutine growth after cancelled cleanup: before=%d now=%d (宽松核对)", before, grown)
 	}
 }
+
+// reader_stalled（Failed/OutcomeProcessError）映射：Worker 侧必须走
+// finishExecution 的 default 分支 Fail(process_error)，不得 Complete，
+// 本地 Active 正常清除（非隔离终局）。
+func TestRunOnceReaderStalledFailsWithProcessError(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	leaseExpiry := time.Now().UTC().Add(10 * time.Minute)
+	hub := &fakeHubClient{leaseExpiry: leaseExpiry, renewOK: true}
+	runner := &fakeRunner{result: opencode.Result{
+		ExecutionID: executionID, TaskID: taskID,
+		State: opencode.StateFailed, Outcome: opencode.OutcomeProcessError, ErrorCode: "reader_stalled",
+		ErrorMessage: "reader_stalled: natural drain timed out after process exit; runner force-closed reader pipes, readers exited within unblock bound, but output may be incomplete",
+		StartedAt:    time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}}
+	runtimeWorker, repo := setupRuntime(t, hub, runner)
+	runtimeWorker.flushLimit = 2 * time.Second
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 50 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, leaseExpiry)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	kind, result, runErr := runtimeWorker.runOnce(ctx, claim)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	if result.State != opencode.StateFailed || result.ErrorCode != "reader_stalled" {
+		t.Fatalf("result = %+v, want Failed/reader_stalled", result)
+	}
+	if kind != outcomeFail {
+		t.Fatalf("kind = %v, want outcomeFail (hub failed=%q completed=%q)", kind, hub.failedWith, hub.completedWith)
+	}
+	hub.mu.Lock()
+	completed := hub.completedWith
+	failed := hub.failedWith
+	hub.mu.Unlock()
+	if completed != "" {
+		t.Fatalf("reader_stalled must not Complete: %q", completed)
+	}
+	if !strings.HasPrefix(failed, "process_error:") {
+		t.Fatalf("reader_stalled must Fail(process_error), got %q", failed)
+	}
+	if runtimeWorker.state.Snapshot().Active() {
+		t.Fatal("non-quarantine reader_stalled must clear local Active")
+	}
+}

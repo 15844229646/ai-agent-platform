@@ -37,8 +37,8 @@ var (
 	ErrOpenCodeUnavailable = errors.New("opencode executable is unavailable")
 	// ErrVersionMismatch 表示实际 OpenCode 版本与期望不符。
 	ErrVersionMismatch = errors.New("opencode version does not match expected version")
-	// ErrQuarantined 表示上一轮进程退出未确认，Runner 拒绝启动新执行。
-	ErrQuarantined = errors.New("runner quarantined: previous process exit not confirmed")
+	// ErrQuarantined 表示上一轮资源退出未确认（进程退出无法确认，或 Reader 退出无法确认），Runner 拒绝启动新执行。
+	ErrQuarantined = errors.New("runner quarantined: previous execution resource exit not confirmed")
 )
 
 // Config 是 Runner 配置。
@@ -117,8 +117,8 @@ type runState struct {
 	emitter *emitter
 	done    chan struct{}
 
-	stdoutReader    *os.File
-	stderrReader    *os.File
+	stdoutReader    io.ReadCloser
+	stderrReader    io.ReadCloser
 	readers         sync.WaitGroup
 	stats           ParserStats
 	outputLimit     bool
@@ -540,7 +540,7 @@ func (runner *Runner) coordinate(run *runState, version string) {
 				run.mu.Lock()
 				run.cancelReason = "quarantined"
 				run.mu.Unlock()
-				runner.quarantineRun(run, waitErr, version)
+				runner.quarantineRun(run, waitErr, version, quarantineProcessExit, nil)
 				return
 			}
 		}
@@ -560,15 +560,31 @@ func (runner *Runner) coordinate(run *runState, version string) {
 	select {
 	case <-readersDone:
 	case <-time.After(2 * time.Second):
+		// 自然排空超时：先记录 reader_stalled 标记再干预。已有 timeout/cancelled
+		// 不覆盖（cancelReasonAt 在 deadline 已过时提升为 timeout），R2 内退出走
+		// Failed(reader_stalled) 而非误报 Succeeded。
+		run.mu.Lock()
+		if run.cancelReason == "" {
+			run.cancelReason = run.cancelReasonAt("reader_stalled", time.Now().UTC())
+		}
+		run.mu.Unlock()
 		if stdoutReader != nil {
-			stdoutReader.Close()
+			_ = stdoutReader.Close()
 		}
 		if stderrReader != nil {
-			stderrReader.Close()
+			_ = stderrReader.Close()
 		}
 		// 调用方不消费事件时，取消 ctx 让 emitter 退出。
 		run.cancel()
-		<-readersDone
+		select {
+		case <-readersDone:
+		case <-time.After(2 * time.Second):
+			// 干预后仍无 Reader 退出确认：事件生产者不可确认退出，
+			// 转隔离终局而非无界等待；复用已创建的 readersDone，
+			// quarantineRun 内只做非阻塞复核，不增加第三段等待。
+			runner.quarantineRun(run, waitErr, version, quarantineReaderExit, readersDone)
+			return
+		}
 	}
 	run.cancel()
 
@@ -596,8 +612,21 @@ func (runner *Runner) coordinate(run *runState, version string) {
 	runner.mu.Unlock()
 }
 
-// quarantineRun 在进程退出无法确认时终结该轮为 quarantined 并锁定 Runner，
+// quarantineCause 区分隔离成因：两种原因同用 StateQuarantined 终局，
+// 但在 ErrorMessage 与 Worker 日志中保留真实未确认对象。
+type quarantineCause string
+
+const (
+	// quarantineProcessExit：Cancel+Close 后主进程 Wait 仍无法确认退出。
+	quarantineProcessExit quarantineCause = "process_exit_unconfirmed"
+	// quarantineReaderExit：进程退出已确认，但强制关读端+取消 ctx 后
+	// Reader 在宽限窗内仍未退出，事件生产者不可确认退出，events 保持打开。
+	quarantineReaderExit quarantineCause = "reader_exit_unconfirmed"
+)
+
+// quarantineRun 在资源退出无法确认时终结该轮为 quarantined 并锁定 Runner，
 // 保留 activeID 直至人工/重启处理，绝不启动第二个 execution。
+// 每轮只由 coordinate 调用一次且调用后立即 return，保证 run.done 单次关闭。
 //
 // 资源关闭顺序（强约束）：先标记隔离并阻止新事件生产（取消 run ctx + 关闭读端），
 // 再等待所有 reader 协程退出，最后由本函数这一唯一关闭责任方关闭 events。
@@ -605,7 +634,7 @@ func (runner *Runner) coordinate(run *runState, version string) {
 // 并在错误信息中明示残留；Collector 侧由 Worker 的 quarantine 终局隔离，不误报已回收。
 // 主进程 Wait goroutine 是隔离期遗留资源：进程管理器的 Close 触发 KILL_ON_JOB_CLOSE，
 // 真正退出由 Job Object 与 Worker 进程退出兜底，本处仅登记等待，不假装回收。
-func (runner *Runner) quarantineRun(run *runState, waitErr error, version string) {
+func (runner *Runner) quarantineRun(run *runState, waitErr error, version string, cause quarantineCause, readersDone chan struct{}) {
 	run.mu.Lock()
 	cancelReason := "quarantined"
 	run.cancelReason = cancelReason
@@ -631,15 +660,29 @@ func (runner *Runner) quarantineRun(run *runState, waitErr error, version string
 
 	// 2) 等待全部事件生产者退出（有上限），3) 唯一责任方关闭 events（exactly-once）。
 	readersExited := true
-	readersDone := make(chan struct{})
-	go func() {
-		run.readers.Wait()
-		close(readersDone)
-	}()
-	select {
-	case <-readersDone:
-	case <-time.After(2 * time.Second):
-		readersExited = false
+	if cause == quarantineReaderExit {
+		// coordinate 已完成「关读端+cancel 后再等 2s」：此处只对传入的
+		// readersDone 做非阻塞复核，不另起等待协程，也不追加第三段等待。
+		// 复核命中（R2 超时与复核间恰好退出）时 readersExited 保持 true，
+		// events 仍由本函数同步关闭，不引入异步迟到关闭。
+		select {
+		case <-readersDone:
+		default:
+			readersExited = false
+		}
+	} else {
+		if readersDone == nil {
+			readersDone = make(chan struct{})
+			go func() {
+				run.readers.Wait()
+				close(readersDone)
+			}()
+		}
+		select {
+		case <-readersDone:
+		case <-time.After(2 * time.Second):
+			readersExited = false
+		}
 	}
 	if readersExited {
 		// 所有发送者已退出，关闭安全且由本函数负责。
@@ -659,11 +702,22 @@ func (runner *Runner) quarantineRun(run *runState, waitErr error, version string
 		ExecutionID: run.executionID, TaskID: run.taskID,
 		OpenCodeVersion: version, StartedAt: run.result.StartedAt, EndedAt: time.Now().UTC(),
 		State: StateQuarantined, Outcome: OutcomeProcessError,
-		ErrorCode: "quarantined", ErrorMessage: security.Redact(waitErrText(waitErr)),
+		ErrorCode: "quarantined",
+	}
+	var baseMessage string
+	switch cause {
+	case quarantineReaderExit:
+		baseMessage = "quarantined: reader_exit_unconfirmed: process exit confirmed; readers did not exit within bound after pipe close and ctx cancel"
+		if wt := waitErrText(waitErr); wt != "" {
+			baseMessage += ": " + wt
+		}
+	default:
+		baseMessage = "quarantined: process_exit_unconfirmed: " + waitErrText(waitErr)
 	}
 	if !readersExited {
-		final.ErrorMessage = security.Redact(final.ErrorMessage + "; quarantine readers did not exit within bound; events channel intentionally left open")
+		baseMessage += "; quarantine readers did not exit within bound; events channel intentionally left open"
 	}
+	final.ErrorMessage = security.Redact(baseMessage)
 	run.result = final
 	_ = run.setStateLocked(StateQuarantined)
 	close(run.done)
@@ -703,6 +757,19 @@ func buildResult(
 		result.State = StateCancelled
 		result.Outcome = OutcomeCancelled
 		result.ErrorCode = "cancelled"
+		return result
+	case "reader_stalled":
+		// 进程已确认退出，但自然排空超时后 Runner 强制关闭了读端与 ctx；
+		// Reader 随后在宽限窗内退出，输出可能不完整，终局必须为 Failed，
+		// 不得在 ExitCode=0 时误报 Succeeded。
+		result.State = StateFailed
+		result.Outcome = OutcomeProcessError
+		result.ErrorCode = "reader_stalled"
+		message := "reader_stalled: natural drain timed out after process exit; runner force-closed reader pipes, readers exited within unblock bound, but output may be incomplete"
+		if wt := waitErrText(waitErr); wt != "" {
+			message += ": " + wt
+		}
+		result.ErrorMessage = security.Redact(message)
 		return result
 	}
 	if outputLimit {
