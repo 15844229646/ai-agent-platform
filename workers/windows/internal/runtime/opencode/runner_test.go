@@ -1062,6 +1062,170 @@ func TestRunnerConcurrentCancel(t *testing.T) {
 	}
 }
 
+// P3-TIMEOUT：Worker waitForRunner 观察到 RunDeadline 到期后走通用 Cancel，
+// 最终仍须分类为 timed_out，而不是被 Cancel 语义改写成 cancelled。
+func TestRunnerCancelAfterRunDeadlineClassifiesTimedOut(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	// 版本探测用瞬时假进程，绝对截止只覆盖 git 校验与启动，测试不依赖探测耗时。
+	installInstantProbe(t, runner, "opencode v9.9.9")
+	request.Deadline = time.Now().UTC().Add(1200 * time.Millisecond)
+	workerCtx, workerCancel := context.WithDeadline(context.Background(), request.Deadline)
+	defer workerCancel()
+
+	events, err := runner.Run(workerCtx, request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case <-events:
+	case <-time.After(10 * time.Second):
+		t.Fatal("process did not emit before deadline")
+	}
+	// 与 Worker 相同：先等父 context 到期，再发起取消。
+	<-workerCtx.Done()
+	if err := runner.Cancel(request.ExecutionID); err != nil {
+		t.Fatalf("Cancel after deadline: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateTimedOut || result.Outcome != OutcomeTimedOut || result.ErrorCode != "timeout" {
+		t.Fatalf("result = %+v, want timed_out despite the late generic Cancel", result)
+	}
+}
+
+// P3-TIMEOUT：deadline 之前用户主动取消，仍分类为 cancelled。
+func TestRunnerCancelBeforeDeadlineClassifiesCancelled(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	request.Deadline = time.Now().UTC().Add(10 * time.Second)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case <-events:
+	case <-time.After(10 * time.Second):
+		t.Fatal("process did not emit before cancel")
+	}
+	if err := runner.Cancel(request.ExecutionID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateCancelled || result.Outcome != OutcomeCancelled || result.ErrorCode != "cancelled" {
+		t.Fatalf("result = %+v, want cancelled before deadline", result)
+	}
+}
+
+// P3-TIMEOUT：Worker 父 context 与 Runner 自身 deadline 同时到期时，两者分类一致为 timed_out。
+func TestRunnerDeadlineClassificationMatchesWorkerContext(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	installInstantProbe(t, runner, "opencode v9.9.9")
+	request.Deadline = time.Now().UTC().Add(1200 * time.Millisecond)
+	workerCtx, workerCancel := context.WithDeadline(context.Background(), request.Deadline)
+	defer workerCancel()
+
+	events, err := runner.Run(workerCtx, request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case <-events:
+	case <-time.After(10 * time.Second):
+		t.Fatal("process did not emit before deadline")
+	}
+	<-workerCtx.Done()
+	drainEvents(t, events)
+	result, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if result.State != StateTimedOut || result.Outcome != OutcomeTimedOut {
+		t.Fatalf("result = %+v, want timed_out from both deadlines", result)
+	}
+}
+
+// P3-TIMEOUT：优先级规则是确定性的——越过 deadline 的取消记为 timeout，否则保留请求方原因。
+func TestCancelReasonPriorityIsDeterministic(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		name      string
+		deadline  time.Time
+		requested string
+		want      string
+	}{
+		{"deadline passed, generic cancel", now.Add(-time.Millisecond), "cancelled", "timeout"},
+		{"deadline passed, timeout cancel", now.Add(-time.Millisecond), "timeout", "timeout"},
+		{"before deadline, user cancel", now.Add(time.Hour), "cancelled", "cancelled"},
+		{"before deadline, timeout reason", now.Add(time.Hour), "timeout", "timeout"},
+		{"no deadline, user cancel", time.Time{}, "cancelled", "cancelled"},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			run := &runState{state: StateRunning, deadline: item.deadline, cancel: func() {}}
+			if !run.requestCancel(item.requested) {
+				t.Fatalf("requestCancel(%q) = false, want true", item.requested)
+			}
+			if run.cancelReason != item.want {
+				t.Fatalf("cancelReason = %q, want %q", run.cancelReason, item.want)
+			}
+		})
+	}
+}
+
+// P3-TIMEOUT：进入终态后的取消请求不能篡改状态与已定原因。
+func TestTerminalCancelRequestKeepsReason(t *testing.T) {
+	for _, terminal := range []State{StateTimedOut, StateCancelled, StateFailed, StateSucceeded} {
+		run := &runState{state: terminal, cancelReason: "timeout", cancel: func() {}}
+		if run.requestCancel("cancelled") {
+			t.Fatalf("requestCancel on %s = true, want false", terminal)
+		}
+		if run.state != terminal {
+			t.Fatalf("state = %s, want %s", run.state, terminal)
+		}
+		if run.cancelReason != "timeout" {
+			t.Fatalf("cancelReason = %q, want unchanged timeout", run.cancelReason)
+		}
+	}
+}
+
+// P3-TIMEOUT：终态后迟到的 Cancel 不得改写已返回的 timed_out 结果。
+func TestRunnerLateCancelKeepsTimedOutResult(t *testing.T) {
+	runner, request := newTestRunner(t, "sleep", nil)
+	installInstantProbe(t, runner, "opencode v9.9.9")
+	request.Deadline = time.Now().UTC().Add(1200 * time.Millisecond)
+	events, err := runner.Run(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	drainEvents(t, events)
+	first, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if first.State != StateTimedOut {
+		t.Fatalf("first result = %+v, want timed_out", first)
+	}
+	if err := runner.Cancel(request.ExecutionID); err != nil {
+		t.Fatalf("late Cancel: %v", err)
+	}
+	if state := runner.GetState(request.ExecutionID); state != StateTimedOut {
+		t.Fatalf("state after late cancel = %s, want timed_out", state)
+	}
+	second, err := runner.Wait(context.Background(), request.ExecutionID)
+	if err != nil {
+		t.Fatalf("second Wait: %v", err)
+	}
+	if second.State != StateTimedOut || second.ErrorCode != "timeout" {
+		t.Fatalf("result after late cancel = %+v, want timed_out", second)
+	}
+}
+
 func TestEventPayloadIsJSON(t *testing.T) {
 	runner, request := newTestRunner(t, "normal", nil)
 	events, err := runner.Run(context.Background(), request)

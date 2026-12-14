@@ -108,6 +108,9 @@ type runState struct {
 	taskID      string
 	ctx         context.Context
 	cancel      context.CancelFunc
+	// deadline 是不可延长的绝对截止（request.Deadline 或入口固定的 Timeout），
+	// 取消原因优先按它判定：已越过它的取消一律是 timeout，与谁先调用取消无关。
+	deadline time.Time
 
 	process managedProcess
 	events  chan Event
@@ -239,6 +242,7 @@ func (runner *Runner) Run(ctx context.Context, request Request) (<-chan Event, e
 		executionID: request.ExecutionID,
 		taskID:      request.TaskID,
 		ctx:         runCtx,
+		deadline:    absoluteDeadline,
 		cancel:      cancelRun,
 		done:        make(chan struct{}),
 		state:       StateStarting,
@@ -756,6 +760,19 @@ func (run *runState) setState(next State) error {
 	return run.setStateLocked(next)
 }
 
+// cancelReasonAt 决定此刻请求取消应记录的原因：不可延长的 deadline 已越过时，
+// 即使是通用 Cancel 路径也记为 timeout，避免 RunDeadline 到期被误分类成用户取消；
+// deadline 之前的取消保持请求方原因（用户主动取消仍是 cancelled）。
+// 调用方必须持有 run.mu，且 deadline 在运行期不可变。
+func (run *runState) cancelReasonAt(requested string, now time.Time) string {
+	if !run.deadline.IsZero() && !now.Before(run.deadline) {
+		return "timeout"
+	}
+	return requested
+}
+
+// requestCancel 只在 Running/Starting 时生效一次：首个请求确定取消原因，
+// 进入终态后的取消请求直接返回 false，不能篡改已定原因与最终状态。
 func (run *runState) requestCancel(reason string) bool {
 	run.mu.Lock()
 	defer run.mu.Unlock()
@@ -765,7 +782,7 @@ func (run *runState) requestCancel(reason string) bool {
 	if err := run.setStateLocked(StateCancelling); err != nil {
 		return false
 	}
-	run.cancelReason = reason
+	run.cancelReason = run.cancelReasonAt(reason, time.Now().UTC())
 	run.cancel()
 	return true
 }
