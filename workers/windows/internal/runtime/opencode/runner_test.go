@@ -1469,22 +1469,33 @@ func TestRunnerReaderStalledQuarantinesWhenReaderNeverExits(t *testing.T) {
 	stderrPayload := "stderr first line" + "\n"
 	runner, request, gatedStdout, gatedStderr := newGatedRunner(t, fakeProcess, stdoutPayload, stderrPayload)
 
+	start := time.Now()
 	events, err := runner.Run(context.Background(), request)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	start := time.Now()
 	select {
 	case <-events:
 	case <-time.After(5 * time.Second):
 		t.Fatal("expected initial event from gated stdout")
 	}
-	// 不释放：等 Runner 自行以 Quarantined 终局返回（名义 4s，裕量放到 15s 防慢 CI 误报）。
-	result, err := runner.Wait(context.Background(), request.ExecutionID)
-	if err != nil {
-		t.Fatalf("Wait: %v", err)
-	}
+	// 不释放：等 Runner 自行以 Quarantined 终局返回。Wait 必须有界，
+	// 否则 Reader 永不退出时测试自身会无限挂起（缺陷被掩盖成超时而非断言失败）。
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer waitCancel()
+	result, err := runner.Wait(waitCtx, request.ExecutionID)
 	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Wait must return quarantined within bound, got err after %.1fs: %v", elapsed.Seconds(), err)
+	}
+	// R1+R2 名义 4s：上限 10s 覆盖慢 CI（越过即证明存在无界/重复等待），
+	// 下限 3.5s 证明确实走完两段停滞窗而非走捷径提前终局。
+	if elapsed > 10*time.Second {
+		t.Fatalf("quarantine return took %.1fs, want bounded R1+R2 (~4s, upper bound 10s)", elapsed.Seconds())
+	}
+	if elapsed < 3500*time.Millisecond {
+		t.Fatalf("quarantine return took only %.1fs, want both stall windows (R1+R2) to elapse (~4s)", elapsed.Seconds())
+	}
 	if result.State != StateQuarantined {
 		t.Fatalf("result state=%s, want quarantined (%+v) after %.1fs", result.State, result, elapsed.Seconds())
 	}
@@ -1495,10 +1506,15 @@ func TestRunnerReaderStalledQuarantinesWhenReaderNeverExits(t *testing.T) {
 		t.Fatalf("ErrorMessage must state events intentionally left open, got %q", result.ErrorMessage)
 	}
 	// events 未被关闭：缓冲事件读尽后探测应为「仍打开」而非关闭。
+	// 必须用 value, ok 形式：已关闭通道的接收永远就绪，若只写 <-events
+	// 会在此处无界自旋，把「events 被提前关闭」这一缺陷伪装成测试挂起。
 probeBackground:
 	for {
 		select {
-		case <-events:
+		case _, ok := <-events:
+			if !ok {
+				t.Fatal("events must stay open while readers are quarantined, but channel was closed")
+			}
 			continue
 		default:
 			break probeBackground
