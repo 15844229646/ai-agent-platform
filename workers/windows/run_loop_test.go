@@ -302,12 +302,12 @@ func buildTestRuntime(t *testing.T, config Config, hub hubExecutionClient, runne
 		t.Fatalf("open state: %v", err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	runtimeWorker, err := buildRuntime(config, "worker-test", hub, stateManager, logger)
+	// 构造阶段注入 Runner：假 Runner 测试不再解析真实 OpenCode 可执行文件。
+	runtimeWorker, err := buildRuntimeWithRunner(config, "worker-test", hub, stateManager, logger, runner)
 	if err != nil {
 		t.Fatalf("build runtime: %v", err)
 	}
 	t.Cleanup(func() { runtimeWorker.store.Close() })
-	runtimeWorker.runner = runner
 	runtimeWorker.flushLimit = 5 * time.Second
 	return runtimeWorker
 }
@@ -997,12 +997,12 @@ func newRealHubRuntime(t *testing.T, env *hubTestEnv, hubClient hubExecutionClie
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	runtimeWorker, err := buildRuntime(config, "worker-integration", hubClient, stateManager, logger)
+	// 真实 Hub 用例同样使用假 Runner，构造阶段注入即可，无需真实 OpenCode CLI。
+	runtimeWorker, err := buildRuntimeWithRunner(config, "worker-integration", hubClient, stateManager, logger, runner)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { runtimeWorker.store.Close() })
-	runtimeWorker.runner = runner
 	runtimeWorker.flushLimit = 15 * time.Second
 	return runtimeWorker
 }
@@ -1945,38 +1945,33 @@ func TestRenewTimerConcurrentInFlightDoesNotLost(t *testing.T) {
 		leaseRenewed: make(chan struct{}, 1),
 	}
 	newExpiry := now.Add(time.Hour)
-	renewDone := make(chan bool, 1)
+	// 显式移交在途窗口：goroutine 进入 renew 在途后阻塞在持久化点，
+	// 主 goroutine 在此期间做 Timer 判定，避免靠调度顺序决定测试结果。
+	inFlight := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	commitResult := make(chan bool, 1)
 	go func() {
 		if !run.beginRenewTransition() {
-			renewDone <- false
+			commitResult <- false
 			return
 		}
-		// 持久化窗口：Timer 并发判定（goroutine 2），必须因在途标记不判 LOST。
-		renewDone <- run.commitRenewTransition(newExpiry)
+		close(inFlight)
+		<-releaseCommit
+		commitResult <- run.commitRenewTransition(newExpiry)
 	}()
-	if !run.beginRenewTransition() {
-		// begin 在另一 goroutine 中竞争；若本处先成功则等待其 commit 路径不可靠，改走确定性路径：
-		run.abortRenewTransition()
-		if !run.beginRenewTransition() {
-			t.Fatal("begin transition must succeed when not lost")
-		}
-	} else {
-		// 已由本 goroutine 成功进入在途；并发 Timer 判定。
-		timerResult := make(chan bool, 1)
-		go func() { timerResult <- run.tryMarkLostForExpiredLease(now) }()
-		if lost := <-timerResult; lost {
-			t.Fatal("timer must not mark LOST while renew transition in flight")
-		}
-		if !run.commitRenewTransition(newExpiry) {
-			t.Fatal("commit must succeed")
-		}
-		renewDone <- true
-	}
-	// 等待并最终断言：若走了竞争路径，结果仍须满足不 LOST 且租约已更新。
 	select {
-	case committed := <-renewDone:
-		if !committed && run.isLost() {
-			t.Fatal("lost must not be set by concurrent timer")
+	case <-inFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("renew transition must enter in-flight state")
+	}
+	if run.tryMarkLostForExpiredLease(now) {
+		t.Fatal("timer must not mark LOST while renew transition in flight")
+	}
+	close(releaseCommit)
+	select {
+	case committed := <-commitResult:
+		if !committed {
+			t.Fatal("commit must succeed while not lost")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("renew transition goroutine stuck")

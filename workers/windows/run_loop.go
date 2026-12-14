@@ -1056,6 +1056,12 @@ func resultsRoot(dataDir string) string {
 }
 
 func buildRuntime(config Config, workerID string, hubClient hubExecutionClient, stateManager *execstate.Manager, logger *slog.Logger) (*workerRuntime, error) {
+	return buildRuntimeWithRunner(config, workerID, hubClient, stateManager, logger, nil)
+}
+
+// buildRuntimeWithRunner 允许在构造阶段注入 Runner：注入非空时跳过 OpenCode 可执行文件解析，
+// 让不依赖真实 CLI 的测试不必创建真实 Runner；生产路径固定传 nil，默认行为不变。
+func buildRuntimeWithRunner(config Config, workerID string, hubClient hubExecutionClient, stateManager *execstate.Manager, logger *slog.Logger, injected runnerController) (*workerRuntime, error) {
 	gitTimeout := time.Duration(config.GitTimeoutSeconds) * time.Second
 	gitValidator, err := verify.NewGitValidator(config.GitPath, gitTimeout)
 	if err != nil {
@@ -1086,17 +1092,21 @@ func buildRuntime(config Config, workerID string, hubClient hubExecutionClient, 
 		store.Close()
 		return nil, fmt.Errorf("create uploader: %w", err)
 	}
-	runner, err := opencode.NewRunner(opencode.Config{
-		OpenCodePath:    config.OpenCodePath,
-		GitValidator:    gitValidator,
-		AllowedRoots:    config.AllowedRoots,
-		DefaultModel:    config.DefaultModel,
-		Timeout:         time.Duration(config.RunTimeoutSeconds) * time.Second,
-		ExpectedVersion: config.ExpectedOpenCodeVersion,
-	})
-	if err != nil {
-		store.Close()
-		return nil, fmt.Errorf("create opencode runner: %w", err)
+	runner := injected
+	if runner == nil {
+		realRunner, runnerErr := opencode.NewRunner(opencode.Config{
+			OpenCodePath:    config.OpenCodePath,
+			GitValidator:    gitValidator,
+			AllowedRoots:    config.AllowedRoots,
+			DefaultModel:    config.DefaultModel,
+			Timeout:         time.Duration(config.RunTimeoutSeconds) * time.Second,
+			ExpectedVersion: config.ExpectedOpenCodeVersion,
+		})
+		if runnerErr != nil {
+			store.Close()
+			return nil, fmt.Errorf("create opencode runner: %w", runnerErr)
+		}
+		runner = realRunner
 	}
 	if logger == nil {
 		logger = slog.Default()
