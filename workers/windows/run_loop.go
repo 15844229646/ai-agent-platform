@@ -268,6 +268,26 @@ func (run *executionRun) effectiveDeadline(now time.Time) time.Time {
 	return deadline
 }
 
+// nextDeadlineWait 返回 Deadline Timer 下次应等待的时长；<=0 表示没有未来截止可等。
+// 只按「仍有效」的截止武装 Timer：RunDeadline 到期后由 Runner 自身终止，此时只保留
+// 租约到期监控（LOST 检测）；两者都已越过则交由 Renew 信号与低频 ticker 兜底，
+// 避免对已过期截止 Reset(0) 形成忙循环。
+func (run *executionRun) nextDeadlineWait(now time.Time) time.Duration {
+	run.mu.Lock()
+	candidates := [2]time.Time{run.runDeadline, run.leaseExpires}
+	run.mu.Unlock()
+	var wait time.Duration
+	for _, candidate := range candidates {
+		if candidate.IsZero() || !now.Before(candidate) {
+			continue
+		}
+		if remaining := candidate.Sub(now); wait == 0 || remaining < wait {
+			wait = remaining
+		}
+	}
+	return wait
+}
+
 func chooseModel(taskModel, defaultModel string) (string, error) {
 	if trimmed := strings.TrimSpace(taskModel); trimmed != "" {
 		return trimmed, nil
@@ -746,17 +766,16 @@ func (rt *workerRuntime) waitForRunner(ctx context.Context, run *executionRun) (
 	// 信号通道缓冲为 1 允许合并通知，合并窗口内 Timer 的全量重读兜底不丢失最新租约。
 	// 低频 ticker 仅兜底 lost/cancel/shutdown 标志，不再承担主要截止检测。
 	resetTimer := func(timer *time.Timer) {
-		remaining := time.Until(run.effectiveDeadline(rt.now()))
-		if remaining < 0 {
-			remaining = 0
-		}
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
 			default:
 			}
 		}
-		timer.Reset(remaining)
+		// 无未来截止时不重置，避免 Reset(0) 立即触发形成忙循环。
+		if remaining := run.nextDeadlineWait(rt.now()); remaining > 0 {
+			timer.Reset(remaining)
+		}
 	}
 	deadlineTimer := time.NewTimer(0)
 	resetTimer(deadlineTimer)

@@ -1239,6 +1239,46 @@ func TestRunOnceRealRunnerStopsAtRunTimeoutDespiteRenew(t *testing.T) {
 	}
 }
 
+// P3-TIMER：RunDeadline 到期而租约仍有效时，执行按 timeout 终结且不得被标记 LOST。
+func TestRunOnceRunDeadlineWithValidLeaseIsNotLost(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	leaseExpiry := time.Now().UTC().Add(10 * time.Minute)
+	hub := &fakeHubClient{leaseExpiry: leaseExpiry, renewOK: true}
+	block := make(chan struct{})
+	runner := &fakeRunner{blockUntil: block, result: opencode.Result{
+		ExecutionID: executionID, TaskID: taskID,
+		State: opencode.StateTimedOut, Outcome: opencode.OutcomeTimedOut, ErrorCode: "timeout",
+		StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}}
+	defer close(block)
+	runtimeWorker, repo := setupRuntime(t, hub, runner)
+	runtimeWorker.config.RunTimeoutSeconds = 1
+	runtimeWorker.renewInterval = 50 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 20 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, leaseExpiry)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	startedAt := time.Now()
+	kind, result, runErr := runtimeWorker.runOnce(ctx, claim)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	if kind == outcomeLost {
+		t.Fatalf("kind = lost, want non-lost while lease is still valid")
+	}
+	if result.State != opencode.StateTimedOut {
+		t.Fatalf("state = %s, want timed_out; kind=%v result=%+v", result.State, kind, result)
+	}
+	if elapsed := time.Since(startedAt); elapsed > 10*time.Second {
+		t.Fatalf("execution ran %s, deadline was not enforced", elapsed)
+	}
+}
+
 // P3-01: RunTimeout 绝对截止不被 Renew 延长；effectiveDeadline=min(abs, lease)。
 func TestP3RunTimeoutAbsoluteNotExtendedByRenew(t *testing.T) {
 	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
@@ -1253,6 +1293,44 @@ func TestP3RunTimeoutAbsoluteNotExtendedByRenew(t *testing.T) {
 	run.setLease(now.Add(5 * time.Minute))
 	if deadline := run.effectiveDeadline(now); !deadline.Equal(now.Add(5 * time.Minute)) {
 		t.Fatalf("effective deadline must shrink to lease: %v", deadline)
+	}
+}
+
+// P3-TIMER：RunDeadline 已过期但租约仍有效时，Timer 必须等到租约到期而不是 Reset(0) 忙循环；
+// 同时不得把「RunDeadline 到期」误判成 Lease LOST。
+func TestNextDeadlineWaitAfterRunDeadlineElapsedWaitsForLease(t *testing.T) {
+	now := time.Now().UTC()
+	run := &executionRun{runDeadline: now.Add(-time.Second), leaseExpires: now.Add(30 * time.Second)}
+	if wait := run.nextDeadlineWait(now); wait != 30*time.Second {
+		t.Fatalf("wait = %s, want 30s until lease expiry (zero-duration reset would spin)", wait)
+	}
+	if run.tryMarkLostForExpiredLease(now) {
+		t.Fatal("run deadline expiry alone must not mark lease lost")
+	}
+	if run.isLost() {
+		t.Fatal("run must not be lost while lease is still valid")
+	}
+}
+
+// P3-TIMER：所有截止都已越过时不再武装 Timer（返回 0），由 Renew 信号与低频 ticker 兜底。
+func TestNextDeadlineWaitZeroWhenAllDeadlinesPassed(t *testing.T) {
+	now := time.Now().UTC()
+	run := &executionRun{runDeadline: now.Add(-time.Minute), leaseExpires: now.Add(-time.Second)}
+	if wait := run.nextDeadlineWait(now); wait != 0 {
+		t.Fatalf("wait = %s, want 0 so the timer stays disarmed", wait)
+	}
+}
+
+// P3-TIMER：仍有效的截止取最早的未来时间点；Renew 延长租约后回到 RunDeadline 与租约的较小者。
+func TestNextDeadlineWaitPicksEarliestFutureDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	run := &executionRun{runDeadline: now.Add(10 * time.Minute), leaseExpires: now.Add(5 * time.Minute)}
+	if wait := run.nextDeadlineWait(now); wait != 5*time.Minute {
+		t.Fatalf("wait = %s, want 5m (lease expires first)", wait)
+	}
+	run.setLease(now.Add(30 * time.Minute))
+	if wait := run.nextDeadlineWait(now); wait != 10*time.Minute {
+		t.Fatalf("wait = %s, want 10m (run deadline first after renew)", wait)
 	}
 }
 
