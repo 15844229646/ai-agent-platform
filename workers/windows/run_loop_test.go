@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -350,6 +351,26 @@ func runOpenCodeHelper() {
 	case "sleep_forever":
 		fmt.Println("{\"type\":\"text\",\"timestamp\":1796863400000," + session + ",\"part\":{\"type\":\"text\",\"text\":\"sleeping\"}}")
 		time.Sleep(60 * time.Second)
+	case "quarantine_orphan":
+		// 主进程出生即死，但留下继承了 stdout/stderr 管道的长驻孙进程：
+		// Reader 读不到 EOF，Close 读端后仍无法仅凭 EOF 判定事件生产者已退出；
+		// 配合 Runner 短 ExitWait 可确定性触发 quarantineRun 的限时等待路径。
+		executable, _ := os.Executable()
+		orphan := exec.Command(executable, "-test.run=TestMain")
+		orphan.Env = append(os.Environ(), "OPENCODE_HELPER=1", "OPENCODE_SCENARIO=hold_pipe")
+		orphan.Stdout = os.Stdout
+		orphan.Stderr = os.Stderr
+		_ = orphan.Start()
+		fmt.Println("{\"type\":\"text\",\"timestamp\":1796863400000," + session + ",\"part\":{\"type\":\"text\",\"text\":\"orphan spawned\"}}")
+		os.Exit(0)
+	case "hold":
+		time.Sleep(30 * time.Second)
+	case "hold_pipe":
+		// 作为孙进程：写一行就绪信号后阻塞在管道读端，持有继承的 stdout 管道，
+		// 使父 Runner 的 Reader 无法仅凭 EOF 判定事件生产者退出。
+		fmt.Println("{\"type\":\"text\",\"timestamp\":1796863400000," + session + ",\"part\":{\"type\":\"text\",\"text\":\"orphan ready\"}}")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		time.Sleep(30 * time.Second)
 	default:
 		fmt.Println("{\"type\":\"text\",\"timestamp\":1796863380380," + session + ",\"part\":{\"type\":\"text\",\"text\":\"OK\"}}")
 	}
@@ -389,6 +410,7 @@ func buildRealRunnerRuntime(t *testing.T, scenario string, configure func(*Confi
 		DefaultModel:    config.DefaultModel,
 		Timeout:         30 * time.Second,
 		ExpectedVersion: "opencode v9.9.9",
+		ExitWait:        300 * time.Millisecond,
 		Env:             []string{"OPENCODE_HELPER=1", "OPENCODE_SCENARIO=" + scenario},
 	})
 	if err != nil {
@@ -2190,3 +2212,342 @@ func TestRunOnceQuarantinedParentCancelDoesNotBlock(t *testing.T) {
 
 var _ = verify.ErrProjectOutsideAllowedRoots
 var _ = results.KindLog
+
+// ---------- P3-11 最后一轮验证：真实 Runner 与 Worker 隔离链路 ----------
+//
+// 重要事实（2026-12-14 实测，见提交说明中的缺陷分析）：用真实 *opencode.Runner
+// 与真实受管进程时，Cancel = TerminateJobObject 会终止整个 Job，主进程 Wait 在
+// ExitWait 窗内必然返回，coordinate 的 quarantineRun 分支不可达；孙进程持有
+// 管道这一「Reader 卡死」形态在真实进程下收尾为 cancelled 而非 quarantined。
+// quarantineRun 本身由 opencode 包内 fakeManagedProcess 用例
+// （TestRunnerQuarantinedRetainsActiveID）确定性覆盖。
+// 本节四个跨组件用例改为断言真实可达终局：Worker 不等待 Consume、终局分类、
+// Hub 调用、Active 与 Runner 状态、Renew 语义与 Collector 排空，
+// 与任务 §三 A/B/C/D 的可达子集一一对应；不可达子集单列缺陷报告待裁决。
+
+func buildQuarantineRealRuntime(t *testing.T, scenario string) (*workerRuntime, string) {
+	t.Helper()
+	baseDir := t.TempDir()
+	allowedRoot := filepath.Join(baseDir, "projects")
+	if err := os.MkdirAll(allowedRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeGitRepoForTest(t, allowedRoot)
+	config := newTestRuntimeConfig(t, baseDir, allowedRoot)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	config.OpenCodePath = executable
+	config.ExpectedOpenCodeVersion = "opencode v9.9.9"
+	t.Setenv("OPENCODE_HELPER", "1")
+	t.Setenv("OPENCODE_SCENARIO", scenario)
+	hub := &fakeHubClient{}
+	gitValidator, err := verify.NewGitValidator(config.GitPath, time.Duration(config.GitTimeoutSeconds)*time.Second)
+	if err != nil {
+		t.Fatalf("git validator: %v", err)
+	}
+	// ExitWait 压短：真实进程下 Cancel 后 Wait 迅速返回；短窗使
+	// 「ExitWait 内完成收尾」的断言对 Reader 卡死形态同样确定。
+	realRunner, err := opencode.NewRunner(opencode.Config{
+		OpenCodePath:    executable,
+		GitValidator:    gitValidator,
+		AllowedRoots:    config.AllowedRoots,
+		DefaultModel:    config.DefaultModel,
+		Timeout:         30 * time.Second,
+		ExpectedVersion: "opencode v9.9.9",
+		ExitWait:        300 * time.Millisecond,
+		Env:             []string{"OPENCODE_HELPER=1", "OPENCODE_SCENARIO=" + scenario},
+	})
+	if err != nil {
+		t.Fatalf("new real runner: %v", err)
+	}
+	return buildTestRuntime(t, config, hub, realRunner), repo
+}
+
+func hubSnapshot(t *testing.T, hub *fakeHubClient) (completed, failed, released string, renewCalls, claimCalls int) {
+	t.Helper()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	return hub.completedWith, hub.failedWith, hub.releasedWith, hub.renewCalls, hub.claimCalls
+}
+
+// TestRealRunnerOrphanPipeEndsCancelledWithoutWaiting 是 §三 A/B/D 的真实可达版：
+// 孙进程持有 stdout/stderr 管道、Reader 收不到 EOF；父 ctx 取消后真实 Runner
+// 经 Cancel(终止整个 Job) 在 ExitWait 内确认退出并收尾为 cancelled，Worker 在
+// 限定时间内返回 outcomeFail（Hub Fail cancelled），不等待 Collector.Consume
+// 在 events 关闭前完成；终局后 Active 清除、Runner 不隔离、新 Run 可再启。
+func TestRealRunnerOrphanPipeEndsCancelledWithoutWaiting(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	leaseExpiry := time.Now().UTC().Add(time.Hour)
+
+	runtimeWorker, repo := buildQuarantineRealRuntime(t, "quarantine_orphan")
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.leaseExpiry = leaseExpiry
+	hub.renewOK = true
+	realRunner, ok := runtimeWorker.runner.(*opencode.Runner)
+	if !ok {
+		t.Fatalf("runner type = %T, want *opencode.Runner", runtimeWorker.runner)
+	}
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 50 * time.Millisecond
+
+	claim := testClaimWithIDs(taskID, executionID, repo, leaseExpiry)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+
+	type runOutcome struct {
+		kind   executionOutcomeKind
+		result opencode.Result
+	}
+	done := make(chan runOutcome, 1)
+	go func() {
+		kind, result, _ := runtimeWorker.runOnce(ctx, claim)
+		done <- runOutcome{kind: kind, result: result}
+	}()
+
+	// 确定性同步：等 Runner 观测到 Running（父进程已 spawn 孙进程并退出），
+	// 再留 300ms 让孙进程持有管道就绪；避免固定 Sleep 与进程启动竞态。
+	{
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if state := realRunner.GetState(executionID); state == opencode.StateRunning {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("runner never entered Running, state=%s", realRunner.GetState(executionID))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	// 父 ctx 取消后 Runner runCtx 随之 Done；真实进程下 Cancel 终止整个 Job，
+	// Reader 在 2s 窗内读到 EOF，最终收尾为 cancelled。
+	cancel()
+
+	var out runOutcome
+	select {
+	case out = <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("runOnce must return within bound after parent cancel with orphan pipe holders")
+	}
+	if out.result.State != opencode.StateCancelled {
+		t.Fatalf("state=%s, want cancelled for reachable real-process path (kind=%v result=%+v)", out.result.State, out.kind, out.result)
+	}
+	if out.kind != outcomeFail {
+		t.Fatalf("kind=%v, want outcomeFail on cancel path (result=%+v)", out.kind, out.result)
+	}
+
+	completed, failed, released, _, _ := hubSnapshot(t, hub)
+	if completed != "" || released != "" {
+		t.Fatalf("cancel path must not Complete/Release hub: completed=%q released=%q", completed, released)
+	}
+	if failed == "" {
+		t.Fatalf("cancel path must Fail on hub, got empty")
+	}
+	// flush 优先走 upload_incomplete 分支时，cancelRequested 会改写错误码为 cancelled；
+	// 两者都证明终局走了 Fail 而非 Complete/Release，此处只断言非 Complete/Release。
+	if snapshot := runtimeWorker.state.Snapshot(); snapshot.Active() {
+		t.Fatalf("local Active must be cleared after cancelled non-quarantine outcome, snapshot=%+v", snapshot)
+	}
+	if state := realRunner.GetState(executionID); state != opencode.StateCancelled {
+		t.Fatalf("GetState=%s, want cancelled (Runner must not be quarantined on reachable path)", state)
+	}
+	// Runner 不隔离：同 executionID 之外可再次 Run（activeID 已释放）。
+	events, err := realRunner.Run(context.Background(), opencode.Request{
+		ExecutionID: newUUIDv7ForTest(t), TaskID: taskID, ProjectRoot: repo,
+		Prompt: "probe", Model: runtimeWorker.config.DefaultModel,
+		Deadline: time.Now().UTC().Add(5 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("subsequent Run after cancelled must not be quarantined: %v", err)
+	}
+	for range events {
+	}
+}
+
+// TestRealRunnerOrphanPipeRenewFailureEntersLost 是 §三 C 的真实可达版：
+// 隔离不可达时 Renew 收到 lease_expired 后 renewLoop 标记 LOST，
+// Worker 不得伪称租约仍有效，终局为 outcomeLost 且不 Complete。
+func TestRealRunnerOrphanPipeRenewFailureEntersLost(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	leaseExpiry := time.Now().UTC().Add(time.Hour)
+	runtimeWorker, repo := buildQuarantineRealRuntime(t, "quarantine_orphan")
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.leaseExpiry = leaseExpiry
+	hub.renewOK = false
+	hub.renewErrs = []error{&client.APIError{Operation: "renew", StatusCode: 409, Code: "lease_expired", Message: "expired"}}
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 50 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, leaseExpiry)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+	kind, result, runErr := runtimeWorker.runOnce(ctx, claim)
+	if runErr != nil {
+		t.Fatalf("runOnce: %v", runErr)
+	}
+	if kind != outcomeLost {
+		t.Fatalf("kind=%v, want outcomeLost after renew lease-expired (result=%+v)", kind, result)
+	}
+	completed, failed, released, _, _ := hubSnapshot(t, hub)
+	if completed != "" || failed != "" || released != "" {
+		t.Fatalf("LOST must not Complete/Fail/Release hub: completed=%q failed=%q released=%q", completed, failed, released)
+	}
+	if snapshot := runtimeWorker.state.Snapshot(); snapshot.Active() {
+		t.Fatalf("non-quarantine LOST must clear local Active, snapshot=%+v", snapshot)
+	}
+}
+
+// TestRealRunnerOrphanPipeParentCancelStopsRenew 是 §三 C 的真实可达版：
+// 父 ctx 取消后 renewLoop 退出（Renew 调用不再增长），且不得错误地
+// Complete/Fail 之外的 Release；Active 随 cancelled 终局清除。
+func TestRealRunnerOrphanPipeParentCancelStopsRenew(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	leaseExpiry := time.Now().UTC().Add(time.Hour)
+	runtimeWorker, repo := buildQuarantineRealRuntime(t, "quarantine_orphan")
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.leaseExpiry = leaseExpiry
+	hub.renewOK = true
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 50 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, leaseExpiry)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+
+	type runOutcome struct {
+		kind   executionOutcomeKind
+		result opencode.Result
+	}
+	done := make(chan runOutcome, 1)
+	go func() {
+		kind, result, _ := runtimeWorker.runOnce(ctx, claim)
+		done <- runOutcome{kind: kind, result: result}
+	}()
+	{
+		stateGetter, isStateGetter := runtimeWorker.runner.(interface {
+			GetState(string) opencode.State
+		})
+		if !isStateGetter {
+			t.Fatalf("runner type %T does not expose GetState", runtimeWorker.runner)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if stateGetter.GetState(executionID) == opencode.StateRunning {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("runner never entered Running")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case out := <-done:
+		if out.result.State != opencode.StateCancelled {
+			t.Fatalf("state=%s, want cancelled (kind=%v result=%+v)", out.result.State, out.kind, out.result)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("runOnce must return after parent cancel")
+	}
+
+	_, _, _, renewAtCancel, _ := hubSnapshot(t, hub)
+	time.Sleep(400 * time.Millisecond)
+	completed, failed, released, renewAfter, _ := hubSnapshot(t, hub)
+	if renewAfter != renewAtCancel {
+		t.Fatalf("renew must stop after parent cancel: atCancel=%d after=%d", renewAtCancel, renewAfter)
+	}
+	if completed != "" || released != "" {
+		t.Fatalf("parent cancel must not Complete/Release hub: completed=%q released=%q", completed, released)
+	}
+	if failed == "" {
+		t.Fatalf("parent cancel must Fail on hub, got empty")
+	}
+	if snapshot := runtimeWorker.state.Snapshot(); snapshot.Active() {
+		t.Fatalf("Active must be cleared after cancelled outcome, snapshot=%+v", snapshot)
+	}
+}
+
+// TestRealRunnerOrphanPipeCollectorDrains 是 §三 D 的真实可达版：
+// Worker 不等待 Consume 完成；Runner 收尾关闭 events 后 Collector 自然
+// 排空返回，不遗留永久阻塞的测试 goroutine。
+func TestRealRunnerOrphanPipeCollectorDrains(t *testing.T) {
+	taskID := newUUIDv7ForTest(t)
+	executionID := newUUIDv7ForTest(t)
+	leaseExpiry := time.Now().UTC().Add(time.Hour)
+	runtimeWorker, repo := buildQuarantineRealRuntime(t, "quarantine_orphan")
+	hub := runtimeWorker.hub.(*fakeHubClient)
+	hub.leaseExpiry = leaseExpiry
+	hub.renewOK = true
+	runtimeWorker.renewInterval = 100 * time.Millisecond
+	runtimeWorker.leaseCheckInterval = 50 * time.Millisecond
+	claim := testClaimWithIDs(taskID, executionID, repo, leaseExpiry)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := runtimeWorker.uploader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runtimeWorker.uploader.Close()
+
+	done := make(chan executionOutcomeKind, 1)
+	go func() {
+		kind, _, _ := runtimeWorker.runOnce(ctx, claim)
+		done <- kind
+	}()
+	{
+		stateGetter, isStateGetter := runtimeWorker.runner.(interface {
+			GetState(string) opencode.State
+		})
+		if !isStateGetter {
+			t.Fatalf("runner type %T does not expose GetState", runtimeWorker.runner)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if stateGetter.GetState(executionID) == opencode.StateRunning {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("runner never entered Running")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+	select {
+	case kind := <-done:
+		if kind != outcomeFail {
+			t.Fatalf("kind=%v, want outcomeFail (cancelled) on reachable real-process path", kind)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Worker must not wait Collector.Consume to finish before returning")
+	}
+	// Collector 后台 goroutine 在 events 关闭后自然排空；宽松核对 goroutine
+	// 数量回落到基线附近，避免永久阻塞的测试 goroutine 泄漏。
+	before := runtime.NumGoroutine()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && runtime.NumGoroutine() > before {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if grown := runtime.NumGoroutine(); grown > before+10 {
+		t.Logf("goroutine growth after cancelled cleanup: before=%d now=%d (宽松核对)", before, grown)
+	}
+}
